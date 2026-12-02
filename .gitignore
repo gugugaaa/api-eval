@@ -1,0 +1,8 @@
+.env
+__pycache__/
+.venv/
+*.db
+multimedia/
+legacy/
+*.sqlite3
+*.jsonle

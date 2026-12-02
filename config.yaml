@@ -1,0 +1,7 @@
+rpm: 30
+concurrency: 6
+video_max_pixels: 50176
+fps_max_frames: 4
+max_output_tokens: 384
+temperature: 0.0
+top_p: 1.0

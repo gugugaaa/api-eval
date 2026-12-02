@@ -1,0 +1,48 @@
+{
+  "avamerg": {
+    "n_samples": 30,
+    "success_rate_percent": 100.0,
+    "format_complete_rate_percent": 100.0,
+    "emotion_accuracy_percent": 63.333333333333336,
+    "strategy_accuracy_percent": 26.666666666666668,
+    "rouge_l_macro_f1_percent": 11.26130196439139,
+    "usage": {
+      "input_tokens": 138129,
+      "cached_input_tokens": 100864,
+      "output_tokens": 5717,
+      "total_tokens": 143846
+    },
+    "errors": 0
+  },
+  "overall": {
+    "n_samples": 30,
+    "success_rate_percent": 100.0,
+    "format_complete_rate_percent": 100.0,
+    "emotion_accuracy_percent": 63.333333333333336,
+    "strategy_accuracy_percent": 26.666666666666668,
+    "rouge_l_macro_f1_percent": 11.26130196439139,
+    "usage": {
+      "input_tokens": 138129,
+      "cached_input_tokens": 100864,
+      "output_tokens": 5717,
+      "total_tokens": 143846
+    },
+    "errors": 0
+  },
+  "run_info": {
+    "run_key": "7107b04287e37dddb0a81f5324b288d9f7c5f01a9cf870481a6872adb77dfbf1",
+    "audio_included": false,
+    "base_url": "https://gptcodex.top/v1",
+    "dataset_filter": "avamerg",
+    "max_output_tokens": 384,
+    "model": "gpt-6.1-terra",
+    "prompt_style": "detailed",
+    "temperature": 0.0,
+    "text_only": false,
+    "thinking_disabled_requested": true,
+    "top_p": 1.0,
+    "video_frames": 4,
+    "video_included": true,
+    "video_max_pixels": 50176
+  }
+}
