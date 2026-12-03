@@ -47,6 +47,54 @@ class ResponsesEvalTests(unittest.TestCase):
         self.assertEqual(parsed["strategy"], "Reflection of feelings")
         self.assertEqual(parsed["response"], "That sounds painful.")
 
+    def test_esconv_prompt_only_changes_allowed_emotions(self):
+        row = {"id": "x", "current_utterance": "I feel sad."}
+        default_prompt = evaluator.build_prompt(row)
+        native_labels = "anxiety, depression, sadness, anger, fear, shame, disgust, nervousness"
+        esconv_prompt = evaluator.build_prompt({**row, "dataset": "esconv"})
+        self.assertEqual(esconv_prompt, default_prompt.replace(", ".join(evaluation.EMOTIONS), native_labels))
+        for dataset in ("ed", "avamerg"):
+            with self.subTest(dataset=dataset):
+                self.assertEqual(evaluator.build_prompt({**row, "dataset": dataset}), default_prompt)
+
+    def test_mixed_dataset_emotion_scoring_preserves_native_categories(self):
+        native_labels = ("anxiety", "depression", "sadness", "anger", "fear", "shame", "disgust", "nervousness")
+        cases = [("esconv", label, label) for label in native_labels] + [
+            ("esconv", "anxiety", "nervousness"),
+            ("esconv", "nervousness", "anxiety"),
+            ("esconv", "depression", "sadness"),
+            ("esconv", "sadness", "depression"),
+            ("esconv", "sadness", "sad"),
+            ("ed", "sad", "sad"),
+            ("ed", "sad", "depression"),
+        ]
+        gold = {}
+        predictions = []
+        for index, (dataset, label, prediction) in enumerate(cases):
+            rid = str(index)
+            gold[rid] = {"id": rid, "dataset": dataset, "emotion": label}
+            # Resolve the vocabulary from gold even if prediction metadata is wrong.
+            predictions.append({"id": rid, "dataset": "ed",
+                                "prediction": f"<emotion>{prediction}</emotion>"})
+        results = evaluation.score_rows(predictions, gold)
+        esconv = results["esconv"]
+        self.assertEqual(esconv["diagnostics"]["emotion_scored_samples"], 13)
+        self.assertEqual(esconv["diagnostics"]["emotion_correct_samples"], 8)
+        self.assertAlmostEqual(esconv["emotion_acc"], 100 * 8 / 13)
+        self.assertEqual(esconv["diagnostics"]["invalid_emotion_labels"], {"sad": 1})
+        self.assertEqual(esconv["diagnostics"]["unknown_gold_emotions"], {})
+        self.assertEqual(esconv["diagnostics"]["gold_emotion_aliases"], {})
+        self.assertEqual(results["ed"]["emotion_acc"], 50)
+        self.assertEqual(results["ed"]["diagnostics"]["invalid_emotion_labels"], {"depression": 1})
+        self.assertEqual(results["overall"]["diagnostics"]["emotion_scored_samples"], 15)
+        self.assertEqual(results["overall"]["emotion_acc"], 60)
+
+    def test_esconv_preextracted_predictions_use_gold_dataset(self):
+        gold = {"x": {"id": "x", "dataset": "esconv", "emotion": "nervousness"}}
+        result = evaluation.score_rows([{"id": "x", "eval_emotion": "nervousness"}], gold)
+        self.assertEqual(result["esconv"]["emotion_acc"], 100)
+        self.assertEqual(result["overall"]["diagnostics"]["invalid_emotion_predictions"], 0)
+
     def test_rate_limiter_spaces_starts(self):
         async def run():
             limiter = evaluator.RateLimiter(120)

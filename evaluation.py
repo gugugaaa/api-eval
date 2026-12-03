@@ -32,14 +32,17 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 DEFAULT_DATA_DIR = ROOT / "test_dataset"
 
-# The output contract requested by the prompt.  Predictions outside this set
-# are counted as invalid for strict emotion accuracy.
+# Default emotion vocabulary; ESConv uses its native labels below.
 EMOTIONS = (
     "afraid", "angry", "annoyed", "anticipating", "anxious", "apprehensive",
     "ashamed", "caring", "confident", "content", "devastated", "disappointed",
     "disgusted", "embarrassed", "excited", "faithful", "furious", "grateful",
     "guilty", "hopeful", "impressed", "jealous", "joyful", "lonely", "nostalgic",
     "prepared", "proud", "sad", "sentimental", "surprised", "terrified", "trusting",
+)
+
+ESCONV_EMOTIONS = (
+    "anxiety", "depression", "sadness", "anger", "fear", "shame", "disgust", "nervousness",
 )
 
 STRATEGIES = (
@@ -82,10 +85,8 @@ STRICT_TAG_SEQUENCE = (
     ("response", "close"),
 )
 
-# esconv uses a coarser emotion vocabulary.  Gold labels are mapped into the
-# requested 32-class space before calculating emotion_acc.  This mapping is
-# deliberately kept separate from prediction parsing: an out-of-vocabulary
-# prediction still violates the 32-class output contract.
+# Legacy gold aliases for the default 32-class vocabulary. ESConv bypasses
+# these aliases so its native categories remain distinct.
 GOLD_EMOTION_ALIASES = {
     "anxiety": "anxious",
     "nervousness": "anxious",
@@ -99,6 +100,10 @@ GOLD_EMOTION_ALIASES = {
 
 TOKEN_RE = re.compile(r"\w+(?:['’]\w+)*|[^\w\s]", re.UNICODE)
 ANY_TAG_RE = re.compile(r"<\s*/?\s*[A-Za-z_][\w:-]*\s*>", re.I)
+
+
+def emotion_labels(dataset: str | None = None) -> tuple[str, ...]:
+    return ESCONV_EMOTIONS if norm_label(dataset) == "esconv" else EMOTIONS
 
 
 def read_records(path: Path) -> list[dict]:
@@ -168,7 +173,7 @@ def extract_tag(text: str, tag: str) -> str | None:
     return value or None
 
 
-def parse_prediction(text: object) -> dict:
+def parse_prediction(text: object, dataset: str | None = None) -> dict:
     """Extract fields and apply the same strict structure used for format accuracy."""
 
     normalized = normalize_markup(text)
@@ -215,7 +220,7 @@ def parse_prediction(text: object) -> dict:
         "format_complete": bool(complete),
         "emotion_raw": raw_emotion,
         "strategy_raw": raw_strategy,
-        "emotion": canonical_prediction(raw_emotion, EMOTIONS),
+        "emotion": canonical_prediction(raw_emotion, emotion_labels(dataset)),
         "strategy": canonical_prediction(raw_strategy, STRATEGIES),
         "response": clean_response(fields.get("response")),
     }
@@ -243,12 +248,12 @@ def canonical_prediction(value: object, labels: tuple[str, ...]) -> str | None:
 def prediction_fields(row: dict) -> dict:
     """Parse raw output, with compatibility fallback for pre-extracted JSONL."""
 
-    parsed = parse_prediction(row.get("prediction", ""))
+    parsed = parse_prediction(row.get("prediction", ""), row.get("dataset"))
     if not row.get("prediction"):
         parsed["format_complete"] = bool(row.get("eval_format_complete"))
         parsed["emotion_raw"] = row.get("eval_emotion")
         parsed["strategy_raw"] = row.get("eval_strategy")
-        parsed["emotion"] = canonical_prediction(row.get("eval_emotion"), EMOTIONS)
+        parsed["emotion"] = canonical_prediction(row.get("eval_emotion"), emotion_labels(row.get("dataset")))
         parsed["strategy"] = canonical_prediction(row.get("eval_strategy"), STRATEGIES)
         parsed["response"] = clean_response(row.get("eval_response"))
     return parsed
@@ -326,16 +331,16 @@ def as_labels(value: object) -> list[str]:
     return [norm_label(item) for item in values if norm_label(item)]
 
 
-def canonical_gold_emotions(value: object) -> tuple[list[str], dict[str, str]]:
+def canonical_gold_emotions(value: object, dataset: str | None = None) -> tuple[list[str], dict[str, str]]:
     """Return canonical gold labels and the raw-to-canonical mappings used."""
 
     mapped: list[str] = []
     aliases: dict[str, str] = {}
-    allowed = {norm_label(label): label for label in EMOTIONS}
+    allowed = {norm_label(label): label for label in emotion_labels(dataset)}
     for raw in as_labels(value):
         if raw in allowed:
             mapped.append(allowed[raw])
-        elif raw in GOLD_EMOTION_ALIASES:
+        elif norm_label(dataset) != "esconv" and raw in GOLD_EMOTION_ALIASES:
             target = GOLD_EMOTION_ALIASES[raw]
             mapped.append(target)
             aliases[raw] = target
@@ -362,8 +367,9 @@ def score_rows(predictions: list[dict], gold: dict[str, dict]) -> dict[str, dict
         merged = dict(gold[rid])
         merged.update(prediction)
         merged["id"] = rid
-        merged["_parsed"] = prediction_fields(prediction)
-        grouped[str(gold[rid].get("dataset") or prediction.get("dataset") or "unknown")].append(merged)
+        merged["dataset"] = str(gold[rid].get("dataset") or prediction.get("dataset") or "unknown")
+        merged["_parsed"] = prediction_fields(merged)
+        grouped[merged["dataset"]].append(merged)
 
     grouped["overall"] = [row for rows in grouped.values() for row in rows]
     output: dict[str, dict] = {}
@@ -391,11 +397,11 @@ def score_group(rows: list[dict]) -> dict:
     allowed_strategy = {norm_label(label): label for label in STRATEGIES}
     for row in rows:
         parsed = row["_parsed"]
-        gold_emotions, aliases = canonical_gold_emotions(row.get("emotion"))
+        gold_emotions, aliases = canonical_gold_emotions(row.get("emotion"), row.get("dataset"))
         for raw, target in aliases.items():
             gold_aliases[f"{raw}->{target}"] += 1
         for raw in as_labels(row.get("emotion")):
-            if not canonical_gold_emotions(raw)[0]:
+            if not canonical_gold_emotions(raw, row.get("dataset"))[0]:
                 unknown_gold_emotions[raw] += 1
         if gold_emotions:
             emotion_total += 1

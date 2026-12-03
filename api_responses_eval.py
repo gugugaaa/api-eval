@@ -71,7 +71,7 @@ def build_prompt(row: dict) -> str:
         "  * <communicative_goal>: Specific supportive aim (do not merely repeat the strategy name).\n"
         "  * <primary_strategy>: Exactly ONE dominant support strategy your reply will execute.\n"
         "- <response>: Natural, warm, concise empathetic reply faithfully executing the plan.\n\n"
-        "Allowed Emotions (choose exactly one):\n" + ", ".join(evaluation.EMOTIONS) + ".\n\n"
+        "Allowed Emotions (choose exactly one):\n" + ", ".join(evaluation.emotion_labels(row.get("dataset"))) + ".\n\n"
         "Allowed Primary Strategies (choose exactly one):\n" + guide + "\n\n"
         "Formatting Rules:\n"
         "- Fill every tag with a concise value in English.\n"

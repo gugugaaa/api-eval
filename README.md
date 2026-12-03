@@ -67,7 +67,7 @@ python .\evaluation.py `
   --markdown .\results\gpt6.1terra\evaluation.md
 ```
 
-输出表格的数值均为百分比。BLEU-1 至 BLEU-4 使用 corpus brevity penalty，ROUGE-L 使用逐样本 LCS F1 的平均值，Dist-1/2 使用生成 response 的 corpus-level distinctness。`esconv` 的 `depression`、`anxiety`、`sadness`、`anger`、`shame`、`fear`、`disgust`、`nervousness` 会在 gold emotion 评分时映射到 32 类词表；预测端输出词仍按 32 类严格检查，越界词会列在 JSON 的 `diagnostics.invalid_emotion_labels` 中。
+输出表格的数值均为百分比。BLEU-1 至 BLEU-4 使用 corpus brevity penalty，ROUGE-L 使用逐样本 LCS F1 的平均值，Dist-1/2 使用生成 response 的 corpus-level distinctness。`esconv` 的生成和情绪评分使用原生 8 类：`anxiety`、`depression`、`sadness`、`anger`、`fear`、`shame`、`disgust`、`nervousness`，不映射到 ED 标签。其他数据集继续使用原有 32 类词表。`overall` 按每条样本所属数据集的词表评分；越界预测词会列在 JSON 的 `diagnostics.invalid_emotion_labels` 中。
 
 空预测仍计入样本数、格式及分类指标的分母；语言指标仅使用可提取回复且存在 reference 的样本，数量见 `response_metric_samples`。
 
