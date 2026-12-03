@@ -17,24 +17,13 @@ import time
 from collections import Counter, defaultdict
 from pathlib import Path
 from urllib.parse import urlparse
-import sys
 
 ROOT = Path(__file__).resolve().parent
 
 from dotenv import load_dotenv
 from openai import AsyncOpenAI
 import yaml
-
-try:
-    import evalution as scoring
-except ModuleNotFoundError:
-    # This checkout retained only evalution.py's bytecode cache. Reuse the
-    # matching source utility elsewhere in the workspace when available.
-    fallback = ROOT.parent / "\u4e34\u65f6\u4e0b\u8f7d\u7684\u6587\u4ef6" / "7b-eval"
-    if not (fallback / "evalution.py").is_file():
-        raise
-    sys.path.insert(0, str(fallback))
-    import evalution as scoring
+import evaluate as scoring
 
 
 DATA_DIR = ROOT / "test_dataset"
@@ -467,7 +456,7 @@ def export(args):
                          "format_complete_rate_percent": 100 * sum(bool(r["eval_format_complete"]) for r in items) / len(items) if items else None,
                          "emotion_accuracy_percent": accuracy("gold_emotion", "eval_emotion"),
                          "strategy_accuracy_percent": accuracy("gold_strategy_teacher", "eval_strategy"),
-                         "rouge_l_macro_f1_percent": 100 * statistics.mean(scoring.rouge_l(h, ref) for h, ref in refs) if refs else None,
+                         "rouge_l_macro_f1_percent": 100 * statistics.mean(scoring.rouge_l_f1(h, ref) for h, ref in refs) if refs else None,
                          "usage": {key: sum(r[key] or 0 for r in items) for key in ("input_tokens", "cached_input_tokens", "output_tokens", "total_tokens")},
                          "errors": sum(r["status"] != "success" for r in items)}
     config = json.loads(db.execute("SELECT config_json FROM runs WHERE run_key=?", (run_key,)).fetchone()[0])

@@ -6,6 +6,12 @@ import api_responses_eval as evaluator
 
 
 class ResponsesEvalTests(unittest.TestCase):
+    def test_load_inputs_uses_existing_evaluation_helpers(self):
+        rows = evaluator.load_inputs(1, "avamerg")
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["id"], "avamerg_test_00001")
+        self.assertEqual(evaluator.scoring.rouge_l_f1("same words", "same words"), 1.0)
+
     def test_prompt_is_detailed_and_contains_plan(self):
         prompt = evaluator.build_prompt({
             "id": "x", "topic": "support", "context": "context",
