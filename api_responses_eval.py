@@ -1,20 +1,17 @@
 #!/usr/bin/env python3
-"""Incremental multimodal evaluation through an OpenAI-compatible /v1/responses API."""
+"""Generate, resume, and export predictions through an OpenAI-compatible /v1/responses API."""
 
 from __future__ import annotations
 
 import argparse
 import asyncio
 import base64
-import hashlib
 import json
 import os
-import re
 import sqlite3
-import statistics
 import subprocess
 import time
-from collections import Counter, defaultdict
+from collections import Counter
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -23,18 +20,11 @@ ROOT = Path(__file__).resolve().parent
 from dotenv import load_dotenv
 from openai import AsyncOpenAI
 import yaml
-import evaluate as scoring
+import evaluation
 
 
 DATA_DIR = ROOT / "test_dataset"
 MEDIA_DIR = ROOT / "multimedia"
-EMOTIONS = (
-    "afraid", "angry", "annoyed", "anticipating", "anxious", "apprehensive",
-    "ashamed", "caring", "confident", "content", "devastated", "disappointed",
-    "disgusted", "embarrassed", "excited", "faithful", "furious", "grateful",
-    "guilty", "hopeful", "impressed", "jealous", "joyful", "lonely", "nostalgic",
-    "prepared", "proud", "sad", "sentimental", "surprised", "terrified", "trusting",
-)
 STRATEGY_DEFINITIONS = (
     ("Question", "Ask a genuine question to seek elaboration, clarification, or exploration from the speaker (a rhetorical question giving advice is Providing Suggestions)."),
     ("Restatement or Paraphrasing", "Repeat or rephrase the speaker's stated events, facts, or meaning without adding a substantial emotional judgment."),
@@ -45,12 +35,8 @@ STRATEGY_DEFINITIONS = (
     ("Information", "Offer factual, explanatory, or practical knowledge as the main act without urging or directing the speaker to take a specific action."),
     ("Others", "Greetings, brief acknowledgments, or conversational replies where none of the 7 support strategies above is clearly the dominant act."),
 )
-STRATEGIES = tuple(name for name, _ in STRATEGY_DEFINITIONS)
 CONFIG_PATH = ROOT / "config.yaml"
 VIDEO_MAX_PIXELS = 50_176
-THINKING_DISABLED = True
-TAG_RE = re.compile(r"<\s*/?\s*[A-Za-z_][\w:-]*\s*>", re.I)
-TAG_NAMES = ("speaker_state", "emotion", "belief_or_interpretation", "need_or_goal", "uncertainty", "listener_plan", "communicative_goal", "primary_strategy", "response")
 
 
 def build_prompt(row: dict) -> str:
@@ -85,7 +71,7 @@ def build_prompt(row: dict) -> str:
         "  * <communicative_goal>: Specific supportive aim (do not merely repeat the strategy name).\n"
         "  * <primary_strategy>: Exactly ONE dominant support strategy your reply will execute.\n"
         "- <response>: Natural, warm, concise empathetic reply faithfully executing the plan.\n\n"
-        "Allowed Emotions (choose exactly one):\n" + ", ".join(EMOTIONS) + ".\n\n"
+        "Allowed Emotions (choose exactly one):\n" + ", ".join(evaluation.EMOTIONS) + ".\n\n"
         "Allowed Primary Strategies (choose exactly one):\n" + guide + "\n\n"
         "Formatting Rules:\n"
         "- Fill every tag with a concise value in English.\n"
@@ -116,25 +102,12 @@ def build_prompt(row: dict) -> str:
     return prompt
 
 
-def parse_prediction(text: str) -> dict:
-    values = defaultdict(list)
-    for tag in TAG_NAMES:
-        values[tag] = [v.strip() for v in re.findall(rf"<{tag}\s*>(.*?)</{tag}\s*>", text or "", re.I | re.S)]
-    result = {}
-    for key, label_set in (("emotion", EMOTIONS), ("primary_strategy", STRATEGIES)):
-        raw = values[key][0] if values[key] else ""
-        result[key] = next((label for label in label_set if raw.casefold() == label.casefold()), raw or None)
-    result["response"] = values["response"][0] if values["response"] else None
-    result["format_complete"] = bool(all(len(values[tag]) == 1 and values[tag][0] for tag in TAG_NAMES))
-    return result
-
-
 def load_inputs(limit: int, dataset: str | None = None) -> list[dict]:
     rows = []
     for path in sorted(DATA_DIR.glob("*.jsonl")):
         if dataset and path.stem.casefold() != dataset.casefold():
             continue
-        file_rows = scoring.read_records(path)
+        file_rows = evaluation.read_records(path)
         if limit:
             file_rows = file_rows[:limit]
         for row in file_rows:
@@ -198,22 +171,14 @@ def open_db(path: Path) -> sqlite3.Connection:
     db.execute("PRAGMA journal_mode=WAL")
     db.execute("PRAGMA synchronous=NORMAL")
     db.execute("PRAGMA busy_timeout=30000")
-    db.execute("CREATE TABLE IF NOT EXISTS runs (run_key TEXT PRIMARY KEY, model TEXT NOT NULL, config_json TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)")
-    db.execute("""CREATE TABLE IF NOT EXISTS responses (
-        cache_key TEXT PRIMARY KEY, run_key TEXT NOT NULL, sample_id TEXT NOT NULL,
-        dataset TEXT, prompt_sha256 TEXT NOT NULL, request_json TEXT NOT NULL,
-        response_text TEXT NOT NULL, status TEXT NOT NULL, error TEXT,
-        input_tokens INTEGER, cached_input_tokens INTEGER, output_tokens INTEGER,
-        total_tokens INTEGER, reasoning_tokens INTEGER, reasoning_items INTEGER,
-        reasoning_content_exposed INTEGER, thinking_disabled_confirmed INTEGER,
-        latency_seconds REAL, raw_response_json TEXT,
-        updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)""")
-    db.execute("CREATE INDEX IF NOT EXISTS idx_responses_run_dataset ON responses(run_key, dataset)")
     columns = {row[1] for row in db.execute("PRAGMA table_info(responses)")}
-    for name, sql_type in (("reasoning_tokens", "INTEGER"), ("reasoning_items", "INTEGER"),
-                           ("reasoning_content_exposed", "INTEGER"), ("thinking_disabled_confirmed", "INTEGER")):
-        if name not in columns:
-            db.execute(f"ALTER TABLE responses ADD COLUMN {name} {sql_type}")
+    if columns and columns != {"dataset", "sample_id", "status", "result_json"}:
+        db.close()
+        raise SystemExit("Old database schema. Keep that file and use a new --db path (default: checkpoint.sqlite3).")
+    db.execute("""CREATE TABLE IF NOT EXISTS responses (
+        dataset TEXT NOT NULL, sample_id TEXT NOT NULL,
+        status TEXT NOT NULL, result_json TEXT NOT NULL,
+        PRIMARY KEY (dataset, sample_id))""")
     db.commit()
     return db
 
@@ -254,7 +219,7 @@ def reasoning_status(response) -> dict:
                        if getattr(item, "type", "") == "reasoning"]
     exposed_reasoning = any(getattr(item, "summary", None) or getattr(item, "content", None)
                             for item in reasoning_items)
-    confirmed = reasoning_tokens == 0 and not exposed_reasoning
+    confirmed = reasoning_tokens == 0 and not reasoning_items
     return {"reasoning_tokens": reasoning_tokens, "reasoning_items": len(reasoning_items),
             "reasoning_content_exposed": bool(exposed_reasoning), "thinking_disabled_confirmed": confirmed}
 
@@ -288,8 +253,8 @@ async def generate(args):
     video_frames = args.video_frames if args.video_frames is not None else int(config.get("fps_max_frames", 4))
     video_max_pixels = int(config.get("video_max_pixels", VIDEO_MAX_PIXELS))
     max_output_tokens = args.max_output_tokens if args.max_output_tokens is not None else int(config.get("max_output_tokens", 384))
-    if rpm < 1 or concurrency < 1:
-        raise SystemExit("RPM and concurrency must both be positive.")
+    if rpm < 1 or concurrency < 1 or args.retries < 0 or args.limit < 0:
+        raise SystemExit("RPM/concurrency must be positive; retries/limit must be nonnegative.")
 
     rows = load_inputs(args.limit, args.dataset)
     if args.smoke:
@@ -302,169 +267,105 @@ async def generate(args):
             row["audio_path"] = None
             row["video_path"] = None
     db = open_db(args.db)
-    run_config = {"base_url": base_url.rstrip("/"), "model": model, "temperature": temperature, "top_p": top_p, "max_output_tokens": max_output_tokens,
-                  "prompt_style": "detailed", "video_frames": video_frames, "video_max_pixels": video_max_pixels,
-                  "thinking_disabled_requested": THINKING_DISABLED, "text_only": args.text_only,
-                  "audio_included": not (args.text_only or args.no_audio), "video_included": not args.text_only,
-                  "dataset_filter": args.dataset}
-    run_key = hashlib.sha256(json.dumps(run_config, sort_keys=True).encode()).hexdigest()
-    db.execute("INSERT OR IGNORE INTO runs(run_key, model, config_json) VALUES (?, ?, ?)",
-               (run_key, model, json.dumps(run_config, ensure_ascii=False, sort_keys=True)))
-    db.commit()
+    completed = set(db.execute("SELECT dataset, sample_id FROM responses WHERE status='success'"))
+    pending = [row for row in rows if (row["dataset"], str(row["id"])) not in completed]
+    skipped = len(rows) - len(pending)
+    print(f"Selected {len(rows)} samples: completed={skipped}, remaining={len(pending)}", flush=True)
+    if not pending:
+        db.close()
+        return
+
     limiter = RateLimiter(rpm)
     semaphore = asyncio.Semaphore(concurrency)
-    client = AsyncOpenAI(api_key=api_key, base_url=base_url.rstrip("/"), max_retries=0, timeout=args.timeout)
     in_flight = 0
     peak_in_flight = 0
+    counter = Counter()
 
     async def one(row):
         nonlocal in_flight, peak_in_flight
-        prompt = build_prompt(row)
-        prompt_hash = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
-        cache_key = hashlib.sha256(f"{run_key}\0{row['id']}".encode()).hexdigest()
-        cached = db.execute("SELECT status, prompt_sha256 FROM responses WHERE cache_key=?", (cache_key,)).fetchone()
-        if cached and cached[0] == "success" and cached[1] == prompt_hash:
-            return "cached"
-        audio = local_media(row.get("audio_path"))
-        video = local_media(row.get("video_path"))
         async with semaphore:
-            content = await asyncio.to_thread(response_input, prompt, audio, video, video_frames, video_max_pixels)
-            request = {"model": model, "input": [{"role": "user", "content": content}],
-                       "temperature": temperature, "top_p": top_p, "max_output_tokens": max_output_tokens,
-                       "reasoning": {"effort": "none"}}
             started = time.perf_counter()
-            error = None
             response = None
-            for attempt in range(args.retries + 1):
-                await limiter.wait()
-                started = time.perf_counter()
-                in_flight += 1
-                peak_in_flight = max(peak_in_flight, in_flight)
-                try:
-                    response = await client.responses.create(**request)
-                    error = None
-                    break
-                except Exception as exc:
-                    error = repr(exc)
-                    if attempt < args.retries:
-                        await asyncio.sleep(min(2 ** attempt, 30))
-                finally:
-                    in_flight -= 1
-        latency = time.perf_counter() - started
-        text = output_text(response) if response else ""
-        in_tok, cache_tok, out_tok, total_tok = usage_values(response) if response else (None, None, None, None)
-        reasoning = reasoning_status(response) if response else {"reasoning_tokens": None, "reasoning_items": None,
-                                                                 "reasoning_content_exposed": None, "thinking_disabled_confirmed": False}
-        status = "success" if response else "error"
-        db.execute("""INSERT INTO responses(cache_key, run_key, sample_id, dataset, prompt_sha256, request_json,
-            response_text, status, error, input_tokens, cached_input_tokens, output_tokens, total_tokens,
-            reasoning_tokens, reasoning_items, reasoning_content_exposed, thinking_disabled_confirmed,
-            latency_seconds, raw_response_json, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
-            ON CONFLICT(cache_key) DO UPDATE SET prompt_sha256=excluded.prompt_sha256, dataset=excluded.dataset,
-            request_json=excluded.request_json, response_text=excluded.response_text,
-            status=excluded.status, error=excluded.error, input_tokens=excluded.input_tokens,
-            cached_input_tokens=excluded.cached_input_tokens, output_tokens=excluded.output_tokens,
-            total_tokens=excluded.total_tokens, latency_seconds=excluded.latency_seconds,
-            reasoning_tokens=excluded.reasoning_tokens, reasoning_items=excluded.reasoning_items,
-            reasoning_content_exposed=excluded.reasoning_content_exposed,
-            thinking_disabled_confirmed=excluded.thinking_disabled_confirmed,
-            raw_response_json=excluded.raw_response_json, updated_at=CURRENT_TIMESTAMP""",
-            (cache_key, run_key, str(row["id"]), row.get("dataset"), prompt_hash,
-             json.dumps({k: v for k, v in request.items() if k != "input"} | {"prompt": prompt, "audio": str(audio) if audio else None, "video": str(video) if video else None}, ensure_ascii=False),
-             text, status, error, in_tok, cache_tok, out_tok, total_tok,
-             reasoning["reasoning_tokens"], reasoning["reasoning_items"],
-             int(reasoning["reasoning_content_exposed"]) if reasoning["reasoning_content_exposed"] is not None else None,
-             int(reasoning["thinking_disabled_confirmed"]), latency,
-             response.model_dump_json() if response else None))
-        db.commit()
-        return status
+            error = None
+            try:
+                prompt = build_prompt(row)
+                audio = local_media(row.get("audio_path"))
+                video = local_media(row.get("video_path"))
+                content = await asyncio.to_thread(response_input, prompt, audio, video, video_frames, video_max_pixels)
+                request = {"model": model, "input": [{"role": "user", "content": content}],
+                           "temperature": temperature, "top_p": top_p, "max_output_tokens": max_output_tokens,
+                           "reasoning": {"effort": "none"}}
+                for attempt in range(args.retries + 1):
+                    await limiter.wait()
+                    in_flight += 1
+                    peak_in_flight = max(peak_in_flight, in_flight)
+                    try:
+                        response = await client.responses.create(**request)
+                        if getattr(response, "status", None) in ("failed", "cancelled"):
+                            raise RuntimeError(f"Response {response.status}: {getattr(response, 'error', None)}")
+                        break
+                    except Exception:
+                        if attempt == args.retries:
+                            raise
+                    finally:
+                        in_flight -= 1
+                    await asyncio.sleep(min(2 ** attempt, 30))
+            except Exception as exc:
+                error = repr(exc)
 
-    counter = Counter()
-    lock = asyncio.Lock()
-    async def task(row):
-        status = await one(row)
-        async with lock:
+            status = "success" if response is not None and error is None else "error"
+            in_tok, cache_tok, out_tok, total_tok = usage_values(response)
+            record = {"id": str(row["id"]), "dataset": row["dataset"],
+                      "prediction": output_text(response) if status == "success" else "", "status": status, "error": error,
+                      "input_tokens": in_tok, "cached_input_tokens": cache_tok,
+                      "output_tokens": out_tok, "total_tokens": total_tok,
+                      **reasoning_status(response), "latency_seconds": time.perf_counter() - started}
+            db.execute("""INSERT INTO responses(dataset, sample_id, status, result_json) VALUES (?, ?, ?, ?)
+                ON CONFLICT(dataset, sample_id) DO UPDATE SET status=excluded.status, result_json=excluded.result_json""",
+                       (row["dataset"], str(row["id"]), status, json.dumps(record, ensure_ascii=False)))
+            db.commit()
             counter[status] += 1
-            finished = sum(counter.values())
+            finished = skipped + sum(counter.values())
             if finished % 10 == 0 or finished == len(rows):
-                print(f"Progress {finished}/{len(rows)}: new={counter['success']}, cached={counter['cached']}, errors={counter['error']}", flush=True)
+                print(f"Progress {finished}/{len(rows)}: new={counter['success']}, skipped={skipped}, errors={counter['error']}", flush=True)
 
     try:
-        await asyncio.gather(*(task(row) for row in rows))
+        async with AsyncOpenAI(api_key=api_key, base_url=base_url.rstrip("/"), max_retries=0, timeout=args.timeout) as client:
+            tasks = [asyncio.create_task(one(row)) for row in pending]
+            try:
+                await asyncio.gather(*tasks)
+            finally:
+                # Finish cancellation before closing the client and database.
+                for task in tasks:
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
     finally:
-        await client.close()
         db.close()
-    print(f"Run key: {run_key}; database: {args.db}; peak in-flight requests: {peak_in_flight}/{concurrency}")
+    print(f"Database: {args.db}; success={skipped + counter['success']}/{len(rows)}; "
+          f"errors={counter['error']}; peak in-flight requests: {peak_in_flight}/{concurrency}")
 
 
 def export(args):
+    if not args.db.is_file():
+        raise SystemExit(f"Database not found: {args.db}")
+    if args.output.resolve() == args.metrics.resolve() or args.db.resolve() in (args.output.resolve(), args.metrics.resolve()):
+        raise SystemExit("Database, predictions, and evaluation must use different paths.")
     db = open_db(args.db)
-    if args.run_key:
-        run_key = args.run_key
-    else:
-        row = db.execute("SELECT run_key FROM runs ORDER BY created_at DESC LIMIT 1").fetchone()
-        if not row:
-            raise SystemExit("No runs recorded yet.")
-        run_key = row[0]
-    records = db.execute("SELECT sample_id,dataset,prompt_sha256,response_text,status,error,input_tokens,cached_input_tokens,output_tokens,total_tokens,latency_seconds,reasoning_tokens,reasoning_items,reasoning_content_exposed,thinking_disabled_confirmed FROM responses WHERE run_key=? ORDER BY dataset,sample_id", (run_key,)).fetchall()
-    exported = []
-    for rec in records:
-        rid, dataset, prompt_hash, text, status, error, itok, ctok, otok, ttok, latency, rtok, ritems, rexposed, confirmed = rec
-        parsed = parse_prediction(text)
-        exported.append({"id": rid, "dataset": dataset, "prompt_sha256": prompt_hash,
-                         "prediction": text, "status": status, "error": error,
-                         "eval_format_complete": parsed["format_complete"], "eval_emotion": parsed["emotion"],
-                         "eval_strategy": parsed["primary_strategy"], "eval_response": parsed["response"],
-                         "input_tokens": itok, "cached_input_tokens": ctok, "output_tokens": otok,
-                         "total_tokens": ttok, "reasoning_tokens": rtok, "reasoning_items": ritems,
-                         "reasoning_content_exposed": bool(rexposed) if rexposed is not None else None,
-                         "thinking_disabled_confirmed": bool(confirmed), "latency_seconds": latency})
-    args.output.parent.mkdir(parents=True, exist_ok=True)
-    with args.output.open("w", encoding="utf-8") as f:
-        for row in exported:
-            f.write(json.dumps(row, ensure_ascii=False) + "\n")
-    stats = defaultdict(list)
-    for item in exported:
-        stats[str(item["dataset"])].append(item)
-    stats["overall"] = exported
-    metrics = {}
-    for name, items in sorted(stats.items()):
-        success = [r for r in items if r["status"] == "success"]
-        by_id = {str(r["id"]): r for r in scoring.read_records(DATA_DIR / f"{name}.jsonl")} if name != "overall" else {}
-        if name == "overall":
-            golds = {str(row["id"]): row for path in sorted(DATA_DIR.glob("*.jsonl")) for row in scoring.read_records(path)}
-        else:
-            golds = by_id
-        metric_rows = []
-        for r in items:
-            gold = golds.get(str(r["id"]), {})
-            metric_rows.append({"status": r["status"], "eval_format_complete": r["eval_format_complete"],
-                                "gold_emotion": gold.get("emotion"), "eval_emotion": r["eval_emotion"],
-                                "gold_strategy_teacher": gold.get("strategy"), "eval_strategy": r["eval_strategy"],
-                                "eval_response": r["eval_response"], "reference_response": gold.get("reference_response")})
-        def accuracy(gold_key, pred_key):
-            pairs = [(r.get(gold_key), str(r.get(pred_key) or "").casefold()) for r in metric_rows if r.get(gold_key)]
-            if not pairs:
-                return None
-            def matches(gold, pred):
-                labels = gold if isinstance(gold, list) else [gold]
-                return any(str(label).casefold() == pred for label in labels)
-            return 100 * sum(matches(gold, pred) for gold, pred in pairs) / len(pairs)
-        refs = [(r["eval_response"], r["reference_response"]) for r in metric_rows if r["eval_response"] and r["reference_response"]]
-        metrics[name] = {"n_samples": len(items), "success_rate_percent": 100 * len(success) / len(items) if items else None,
-                         "format_complete_rate_percent": 100 * sum(bool(r["eval_format_complete"]) for r in items) / len(items) if items else None,
-                         "emotion_accuracy_percent": accuracy("gold_emotion", "eval_emotion"),
-                         "strategy_accuracy_percent": accuracy("gold_strategy_teacher", "eval_strategy"),
-                         "rouge_l_macro_f1_percent": 100 * statistics.mean(scoring.rouge_l_f1(h, ref) for h, ref in refs) if refs else None,
-                         "usage": {key: sum(r[key] or 0 for r in items) for key in ("input_tokens", "cached_input_tokens", "output_tokens", "total_tokens")},
-                         "errors": sum(r["status"] != "success" for r in items)}
-    config = json.loads(db.execute("SELECT config_json FROM runs WHERE run_key=?", (run_key,)).fetchone()[0])
-    result = {**metrics, "run_info": {"run_key": run_key, **config, "prompt_style": "detailed"}}
-    args.metrics.parent.mkdir(parents=True, exist_ok=True)
-    args.metrics.write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    print(json.dumps(result.get("overall", {}), ensure_ascii=False, indent=2))
-    db.close()
+    try:
+        lines = [row[0] for row in db.execute("SELECT result_json FROM responses ORDER BY dataset, sample_id")]
+    finally:
+        db.close()
+    if not lines:
+        raise SystemExit("No predictions recorded yet.")
+    predictions = [json.loads(line) for line in lines]
+    results = evaluation.score_rows(predictions, evaluation.load_gold(DATA_DIR))
+    evaluation.write_text_atomic(args.output, "\n".join(lines) + "\n")
+    evaluation.write_text_atomic(args.metrics, json.dumps(results, ensure_ascii=False, indent=2) + "\n")
+    print(evaluation.markdown_table(results))
+    errors = sum(row["status"] != "success" for row in predictions)
+    print(f"Exported {len(lines)} recorded samples ({errors} errors): {args.output}")
+    print(f"Evaluation: {args.metrics}")
 
 
 def main():
@@ -472,7 +373,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
     run = sub.add_parser("run", help="Generate missing responses and cache them in SQLite")
-    run.add_argument("--db", type=Path, default=ROOT / "evaluation.sqlite3")
+    run.add_argument("--db", type=Path, default=ROOT / "checkpoint.sqlite3")
     run.add_argument("--limit", type=int, default=0, help="First N rows per dataset; use 30 for a pilot")
     run.add_argument("--dataset", default=None, help="Only evaluate one JSONL dataset by filename stem")
     run.add_argument("--smoke", action="store_true", help="Send only the first multimodal row to verify API compatibility")
@@ -491,10 +392,9 @@ def main():
     run.add_argument("--timeout", type=float, default=300)
     run.set_defaults(func=lambda a: asyncio.run(generate(a)))
     ex = sub.add_parser("export", help="Export cached predictions and metrics")
-    ex.add_argument("--db", type=Path, default=ROOT / "evaluation.sqlite3")
-    ex.add_argument("--run-key", default="")
+    ex.add_argument("--db", type=Path, default=ROOT / "checkpoint.sqlite3")
     ex.add_argument("--output", type=Path, default=ROOT / "predictions.jsonl")
-    ex.add_argument("--metrics", type=Path, default=ROOT / "metric.json")
+    ex.add_argument("--metrics", type=Path, default=ROOT / "evaluation.json")
     ex.set_defaults(func=export)
     args = parser.parse_args()
     args.func(args)

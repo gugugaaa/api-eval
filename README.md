@@ -1,6 +1,6 @@
 # 外部 API 评测
 
-`api_responses_eval.py` 用 OpenAI-compatible `/v1/responses` 做 zero-shot，固定 `detailed` prompt。它读取 `test_dataset/*.jsonl`，从 `<response>` 提取自然语言回复，从标签提取情绪和策略。
+`api_responses_eval.py` 读取 `test_dataset/*.jsonl`，用 OpenAI-compatible `/v1/responses` 做 zero-shot，固定 `detailed` prompt，负责生成、断点续传和导出。`evaluation.py` 统一负责标签解析和评分，旧 `evaluate.py` 已删除。
 
 ## 配置与试跑
 
@@ -12,25 +12,69 @@ API_KEY=...
 MODEL=...
 ```
 
-`config.yaml` 控制 `rpm`、`concurrency`、`video_max_pixels`、`fps_max_frames`、`max_output_tokens` 和温度。默认试跑每个数据集取 30 条，合计最多 90 条：
+`config.yaml` 控制 `rpm`、`concurrency`、`video_max_pixels`、`fps_max_frames`、`max_output_tokens` 和温度。音视频处理需要 PATH 中有 `ffmpeg` 和 `ffprobe`。试跑每个数据集取 30 条，合计最多 90 条：
 
 ```powershell
 cd E:\LearnProjects\vllm-local-workspace\外部评测
-\.venv\Scripts\python.exe .\api_responses_eval.py run --limit 30
-\.venv\Scripts\python.exe .\api_responses_eval.py export
+.\.venv\Scripts\python.exe .\api_responses_eval.py run --limit 30
+.\.venv\Scripts\python.exe .\api_responses_eval.py export `
+  --output .\results\predictions.jsonl `
+  --metrics .\results\evaluation.json
 ```
 
-Responses 返回的输入、缓存输入、输出和 reasoning token 会分列记录。这里仅使用服务商响应体里的 token 数，不计算费用。成功结果会被 SQLite 复用，失败项下次自动重试。
+默认数据库是 `checkpoint.sqlite3`。再次执行同一条 `run` 命令会跳过成功样本，重试失败和未处理样本。去掉 `--limit 30` 即可补跑全部剩余样本；`--dataset ed` 可只跑一个数据集。日志显示本次选中的总数、已完成数和错误数。
+
+`export` 输出已落盘记录的快照，保留失败项及其错误信息，并直接调用 `evaluation.py` 生成评测 JSON。默认输出为仓库根目录的 `predictions.jsonl` 和 `evaluation.json`。未跑完时导出的是阶段性结果，最终交付前应确认运行摘要中成功数等于选中总数、错误数为零。
 
 ## 多模态与思考
 
-WAV 音频通过 `input_audio` 发送。视频以 `ffprobe` 读取时长，再用 ffmpeg 均匀抽取 4 帧；每帧等比缩放且总像素不超过 50,176，与原 `VIDEO_MAX_PIXELS` 上限一致。帧数可在 YAML 中设置。输入图像由 Responses API 以 `input_image` 接收。当前配置模型的 OpenRouter endpoint 返回 `No endpoints found that support input audio`，所以完整 AvaMERG 评测暂时无法运行；`--no-audio` 和 `--text-only` 仅用于能力诊断，不能当作完整评测结果。
+WAV 音频通过 `input_audio` 发送。视频以 `ffprobe` 读取时长，再用 ffmpeg 均匀抽取 4 帧；每帧等比缩放且总像素不超过 50,176，与原 `VIDEO_MAX_PIXELS` 上限一致。帧数可在 YAML 中设置。输入图像由 Responses API 以 `input_image` 接收。此前配置模型的 OpenRouter endpoint 返回 `No endpoints found that support input audio`，完整 AvaMERG 评测需要支持音频的 endpoint。
+
+`--no-audio` 和 `--text-only` 用于能力诊断，使用单独的数据库，例如 `run --smoke --no-audio --db diagnostic.sqlite3`，避免诊断结果被正式评测复用。
 
 请求固定携带 `reasoning: {"effort":"none"}`。返回中的 reasoning token 数和 reasoning item 会写入 SQLite/预测导出；`thinking_disabled_confirmed` 只有在 reasoning token 为零且没有 reasoning item 时才为 true。若服务商忽略该参数或仍返回 reasoning，该标记为 false。
 
 ## SQLite
 
-- `runs`：模型与生成参数，使用配置哈希标识兼容的一次评测设置。
-- `responses`：每 run/sample 一行，保存 prompt 哈希、请求摘要、原始响应/文本、状态和错误、输入/缓存输入/输出/总/reasoning tokens、思考关闭确认、延迟及更新时间。WAL 支持增量写入。
+只有一张 `responses` 表：
 
-评分字段可从响应正文和源 JSONL 重算，不另存一份重复指标数据。API key 不写入数据库。
+```sql
+CREATE TABLE responses (
+    dataset TEXT NOT NULL,
+    sample_id TEXT NOT NULL,
+    status TEXT NOT NULL,
+    result_json TEXT NOT NULL,
+    PRIMARY KEY (dataset, sample_id)
+);
+```
+
+启动时一次性读取 `status='success'` 的样本标识，过滤后仅处理剩余样本。每条结束立即 UPSERT 并提交，保留 WAL；没有 run、哈希、pending/running 状态或配置版本管理。一个数据库对应固定模型、参数、prompt 和输入数据，变更这些内容时使用新的 `--db` 路径。
+
+`result_json` 就是最终 JSONL 的一条记录，包含 `id`、`dataset`、完整 `prediction` 正文、`status`、`error`、输入/缓存输入/输出/总/reasoning token、思考关闭确认和耗时。不保存请求内容、完整 API 响应或重复的 `eval_*` 字段。token 取自服务商响应，不计算费用；API key 不写入数据库。
+
+请求成功落盘即跳过，标签缺失或格式错误由评分处理，不因此重新生成。网络请求重试耗尽、媒体读取或抽帧失败会保存为 `error`，下次重跑。并发完成顺序不影响续传；中断时已提交的记录保留，尚未提交的请求可能重做。
+
+Codespace 停止后可继续使用持久化的数据库；重建或删除环境前，先结束程序再备份数据库文件。旧两表数据库会被拒绝打开，请保留旧文件并使用新的路径；已有 JSONL 可以直接交给 `evaluation.py` 重算评分。
+
+## 独立评分
+
+`evaluation.py` 是唯一的解析和评分实现。它从预测正文提取 `<response>`、`<emotion>` 和 `<primary_strategy>`，语言指标只比较生成回复与数据集的 `reference_response`。`export` 与独立评分调用同一组函数，评测 JSON 的字段和计算口径一致。JSONL 和评测 JSON 都先写临时文件再替换。
+
+```powershell
+python .\evaluation.py `
+  --predictions .\results\gpt6.1terra\predictions.jsonl `
+  --output .\results\gpt6.1terra\evaluation.json `
+  --markdown .\results\gpt6.1terra\evaluation.md
+```
+
+输出表格的数值均为百分比。BLEU-1 至 BLEU-4 使用 corpus brevity penalty，ROUGE-L 使用逐样本 LCS F1 的平均值，Dist-1/2 使用生成 response 的 corpus-level distinctness。`esconv` 的 `depression`、`anxiety`、`sadness`、`anger`、`shame`、`fear`、`disgust`、`nervousness` 会在 gold emotion 评分时映射到 32 类词表；预测端输出词仍按 32 类严格检查，越界词会列在 JSON 的 `diagnostics.invalid_emotion_labels` 中。
+
+空预测仍计入样本数、格式及分类指标的分母；语言指标仅使用可提取回复且存在 reference 的样本，数量见 `response_metric_samples`。
+
+## 验证
+
+```powershell
+.\.venv\Scripts\python.exe -m unittest -v
+```
+
+续传、失败重跑、并发中断和导出一致性测试使用模拟 API，不产生请求费用。视频测试在缺少本地视频或 ffmpeg 时跳过。

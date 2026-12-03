@@ -5,4 +5,7 @@ __pycache__/
 multimedia/
 legacy/
 *.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
 *.jsonle
+results/
