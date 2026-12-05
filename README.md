@@ -2,6 +2,62 @@
 
 `api_responses_eval.py` 读取 `test_dataset/*.jsonl`，用 OpenAI-compatible `/v1/responses` 做 zero-shot，固定 `detailed` prompt，负责生成、断点续传和导出。`evaluation.py` 统一负责标签解析和评分，旧 `evaluate.py` 已删除。
 
+## ESConv teacher strategy evaluation
+
+`api_esconv_eval.py` labels the existing `reference_response`, with one required
+`primary_strategy` and optional `secondary_strategy` / `tertiary_strategy`.
+Unused slots are JSON `null`; non-null labels must be distinct and consecutive.
+The English prompt is in `prompts/esconv_strategy_en.md`, translated from the
+reviewed Chinese draft in `legacy/`. The source emotion label remains known
+input, is preserved under `gold.emotion`, and is neither generated nor scored.
+Gold strategies never enter the API request. This evaluator is text-only.
+
+It uses the same `.env` connection settings (`BASE_URL` ending in `/v1`) and
+`config.yaml` rate, concurrency, sampling, and output-token options as the response
+evaluator. CLI options override YAML. `--strategy-max-tokens` defaults to 24 and
+is a prompt instruction; only the total output budget is enforced by the API.
+No local tokenizer or model is loaded. Requests include `reasoning.effort=none`.
+
+```powershell
+.\.venv\Scripts\python.exe .\api_esconv_eval.py run --limit 30
+.\.venv\Scripts\python.exe .\api_esconv_eval.py export --limit 30
+
+# Resume all remaining samples, then export the full scope.
+.\.venv\Scripts\python.exe .\api_esconv_eval.py run
+.\.venv\Scripts\python.exe .\api_esconv_eval.py export
+```
+
+The default database is `esconv_checkpoint.sqlite3`, with a single four-column
+`annotations(dataset, sample_id, status, result_json)` table and composite primary
+key `(dataset, sample_id)`. Each result is immediately upserted and committed using
+WAL. Rerunning skips completed API responses and retries request errors. Invalid
+JSON, invalid labels, and incomplete responses remain recorded and are not
+regenerated. Interruptions preserve committed rows; uncommitted requests may repeat.
+One database corresponds to fixed input, model, parameters, and prompt; use a new
+`--db` when changing these. The response evaluator's database is incompatible.
+
+`export` writes recorded results in input order, including errors, to
+`results/esconv_teacher/predictions.jsonl`, and scores to
+`results/esconv_teacher/evaluation.json`. Each JSONL row includes raw `prediction`,
+the three parsed slots, `parse_error`, request status/error, source gold labels,
+token usage, reasoning diagnostics, and latency. Files are replaced atomically.
+The teacher's JSON parser and scoring live in `api_esconv_eval.py`; do not pass
+these records to the response-generation XML scorer in `evaluation.py`.
+
+Use the same `--input` and `--limit` for a pilot run and export. Metrics cover the
+selected input scope, including missing, failed, and invalid samples as empty
+predictions. The JSONL contains only recorded rows; counts explicitly expose
+missing rows. `complete` means all selected API requests completed, not that all
+annotations were valid. Inspect `invalid_outputs` separately.
+
+All metrics are percentages. Primary set hit rate checks membership in the
+unordered gold list; it does not measure ranking accuracy. Set exact match,
+micro precision/recall/F1, macro-F1, and per-strategy scores use gold sets with
+one to three labels. Gold sets larger than three are separately counted and
+excluded from these set metrics; primary hit rate still includes them. Macro-F1
+averages all eight strategies with zero for undefined class scores. No gold
+list is truncated or treated as a ranking. `Others` may cooccur with other labels.
+
 ## 配置与试跑
 
 `.env` 只放服务商连接信息：

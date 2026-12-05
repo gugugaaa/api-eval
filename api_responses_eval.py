@@ -26,14 +26,14 @@ import evaluation
 DATA_DIR = ROOT / "test_dataset"
 MEDIA_DIR = ROOT / "multimedia"
 STRATEGY_DEFINITIONS = (
-    ("Question", "Ask a genuine question to seek elaboration, clarification, or exploration from the speaker (a rhetorical question giving advice is Providing Suggestions)."),
-    ("Restatement or Paraphrasing", "Repeat or rephrase the speaker's stated events, facts, or meaning without adding a substantial emotional judgment."),
-    ("Reflection of feelings", "Explicitly recognize, name, or mirror the speaker's feelings or emotional experience (e.g., 'That sounds painful'); mere factual repetition does not count."),
-    ("Self-disclosure", "Share a specific personal experience, feeling, or circumstance about yourself that relates to the speaker (a generic 'I understand' does not count)."),
-    ("Affirmation and Reassurance", "Validate the speaker, recognize their strengths or effort, or offer encouragement and supportive reassurance."),
-    ("Providing Suggestions", "Recommend a concrete action, coping step, or way forward for the speaker to try, consider, or change, whether direct ('try...') or indirect ('maybe you could...')."),
-    ("Information", "Offer factual, explanatory, or practical knowledge as the main act without urging or directing the speaker to take a specific action."),
-    ("Others", "Greetings, brief acknowledgments, or conversational replies where none of the 7 support strategies above is clearly the dominant act."),
+    ("Question", "提出真正用于促使对方展开说明、澄清或探索的疑问（以建议为目的的反问归为 Providing Suggestions）。"),
+    ("Restatement or Paraphrasing", "重复或改述对方陈述的事件、事实或含义，不额外加入明显的情绪判断。"),
+    ("Reflection of feelings", "明确识别、说出或映照对方的感受或情绪体验（例如“听起来这很痛苦”）；单纯重复事实不算。"),
+    ("Self-disclosure", "分享与对方有关的具体个人经历、感受或处境；泛泛地说“我理解”不算。"),
+    ("Affirmation and Reassurance", "肯定对方、认可其优点或努力，或给予鼓励和支持性的安慰。"),
+    ("Providing Suggestions", "建议对方尝试、考虑或改变某件具体事情，提供应对步骤或行动方向；直接表达（“试着……”）和间接表达（“或许你可以……”）都算。"),
+    ("Information", "主要提供事实、解释或实用知识，但不劝说或指示对方采取特定行动。"),
+    ("Others", "问候、简短回应或一般对话内容；以上 7 种支持策略均不是明显的主导行为时，归为此类。"),
 )
 CONFIG_PATH = ROOT / "config.yaml"
 VIDEO_MAX_PIXELS = 50_176
@@ -48,56 +48,50 @@ def build_prompt(row: dict) -> str:
             raise ValueError(f"{row['id']}: invalid dialogue role {turn.get('role')!r}")
         history.append(f"{role}: {str(turn.get('content', turn.get('text', ''))).strip()}")
     guide = "\n".join(f"  - {name}: {desc}" for name, desc in STRATEGY_DEFINITIONS)
-    history_text = "\n".join(history) or "(none)"
+    history_text = "\n".join(history) or "（无）"
     prompt = (
-        "Task: Act as an empathetic listener. Analyze the dialogue and any available "
-        "audio/video of the current speaker utterance, then plan and generate an "
-        "empathetic response.\n\n"
-        "Strict Generation Order (follow step by step without reordering):\n"
+        "任务：扮演一名有同理心的倾听者。分析对话以及当前说话者话语中可用的音频/视频，随后规划并生成有同理心的回复。\n\n"
+        "严格按照以下顺序逐步生成，不得调换：\n"
         "1. <speaker_state> -> 2. <listener_plan> (<communicative_goal> -> "
         "<primary_strategy>) -> 3. <response>.\n"
-        "Each stage must build directly on the previous stage: first infer the "
-        "speaker's state from evidence, then decide your communicative goal and "
-        "single primary strategy, and finally write a response that faithfully "
-        "executes that goal and strategy.\n\n"
-        "Field Definitions and Roles:\n"
-        "- <speaker_state>: Evidence-grounded analysis of the speaker based ONLY on "
-        "the dialogue, context, and supplied audio/video (do not invent facts or diagnose).\n"
-        "  * <emotion>: Identify the speaker's current emotion (choose exactly one).\n"
-        "  * <belief_or_interpretation>: Summarize how the speaker interprets their situation.\n"
-        "  * <need_or_goal>: Infer what support, understanding, or help the speaker seeks.\n"
-        "  * <uncertainty>: State explicitly what cannot be inferred confidently.\n"
-        "- <listener_plan>: Plan your reply BEFORE writing it.\n"
-        "  * <communicative_goal>: Specific supportive aim (do not merely repeat the strategy name).\n"
-        "  * <primary_strategy>: Exactly ONE dominant support strategy your reply will execute.\n"
-        "- <response>: Natural, warm, concise empathetic reply faithfully executing the plan.\n\n"
-        "Allowed Emotions (choose exactly one):\n" + ", ".join(evaluation.emotion_labels(row.get("dataset"))) + ".\n\n"
-        "Allowed Primary Strategies (choose exactly one):\n" + guide + "\n\n"
-        "Formatting Rules:\n"
-        "- Fill every tag with a concise value in English.\n"
-        "- Output ONLY the tagged structure, with no text before <speaker_state> or after </response>.\n\n"
-        f"Topic: {row.get('topic') or 'None'}\n"
-        f"Context: {row.get('context') or '(not provided)'}\n"
-        f"Earlier dialogue:\n{history_text}\n\n"
-        f"Current speaker utterance:\n{str(row.get('current_utterance') or '').strip()}"
+        "每个阶段都要建立在前一阶段的基础上：先根据证据推断说话者的状态，再确定沟通目标和一个主策略，最后撰写忠实执行该目标和策略的回复。\n\n"
+        "字段定义与作用：\n"
+        "- <speaker_state>：只依据对话、上下文和提供的音频/视频分析说话者；不得编造事实或进行诊断。\n"
+        "  * <emotion>：识别说话者当前的情绪，只选一个类别。\n"
+        "  * <belief_or_interpretation>：概括说话者如何理解自己的处境。\n"
+        "  * <need_or_goal>：推断说话者希望得到什么支持、理解或帮助。\n"
+        "  * <uncertainty>：明确说明哪些内容无法有把握地推断。\n"
+        "- <listener_plan>：写回复前先拟定计划。\n"
+        "  * <communicative_goal>：写出具体的支持目标，不要只重复策略名称。\n"
+        "  * <primary_strategy>：只选一个你将在回复中执行的主导支持策略。\n"
+        "- <response>：自然、温暖、简洁，并忠实执行上述计划的回复。\n\n"
+        "允许的情绪类别（只选一个）：\n" + ", ".join(evaluation.emotion_labels(row.get("dataset"))) + ".\n\n"
+        "允许的主策略（只选一个）：\n" + guide + "\n\n"
+        "格式要求：\n"
+        "- 每个标签内都填写简洁的英文内容。\n"
+        "- 只能输出下方标签结构；<speaker_state> 之前和 </response> 之后都不得添加文字。\n\n"
+        f"话题：{row.get('topic') or '无'}\n"
+        f"上下文：{row.get('context') or '（未提供）'}\n"
+        f"较早的对话：\n{history_text}\n\n"
+        f"当前说话者的话语：\n{str(row.get('current_utterance') or '').strip()}"
     )
     if row.get("audio_path"):
         prompt += "\n<audio>"
     if row.get("video_path"):
         prompt += "\n<video>"
     prompt += (
-        "\n\nReturn exactly this structure, with a short value inside every tag:\n"
+        "\n\n严格按以下结构输出，并在每个标签中填写简短内容：\n"
         "<speaker_state>\n"
-        "<emotion>one allowed emotion</emotion>\n"
-        "<belief_or_interpretation>evidence-grounded interpretation</belief_or_interpretation>\n"
-        "<need_or_goal>possible need or goal</need_or_goal>\n"
-        "<uncertainty>what cannot be inferred confidently</uncertainty>\n"
+        "<emotion>一个允许的情绪类别</emotion>\n"
+        "<belief_or_interpretation>基于证据的处境理解</belief_or_interpretation>\n"
+        "<need_or_goal>可能的需要或目标</need_or_goal>\n"
+        "<uncertainty>无法有把握推断的内容</uncertainty>\n"
         "</speaker_state>\n"
         "<listener_plan>\n"
-        "<communicative_goal>listener's goal</communicative_goal>\n"
-        "<primary_strategy>one allowed strategy</primary_strategy>\n"
+        "<communicative_goal>倾听者的沟通目标</communicative_goal>\n"
+        "<primary_strategy>一个允许的策略名称</primary_strategy>\n"
         "</listener_plan>\n"
-        "<response>empathetic reply</response>"
+        "<response>有同理心的英文回复</response>"
     )
     return prompt
 

@@ -29,8 +29,8 @@ class ResponsesEvalTests(unittest.TestCase):
             "dialogue_history": [{"role": "user", "content": "hello"}],
             "current_utterance": "I feel sad.",
         })
-        self.assertIn("Strict Generation Order", prompt)
-        self.assertIn("Allowed Primary Strategies", prompt)
+        self.assertIn("严格按照以下顺序逐步生成", prompt)
+        self.assertIn("允许的主策略", prompt)
         self.assertIn("<communicative_goal>", prompt)
         self.assertNotIn("Choose exactly one primary strategy from:", prompt)
 
@@ -185,7 +185,7 @@ class CheckpointFlowTests(unittest.TestCase):
 
     @staticmethod
     def sample_id(request):
-        return request["input"][0]["content"][0]["text"].split("Current speaker utterance:\nsample ")[1].split("\n", 1)[0]
+        return request["input"][0]["content"][0]["text"].split("当前说话者的话语：\nsample ")[1].split("\n", 1)[0]
 
     @staticmethod
     def client(handler):

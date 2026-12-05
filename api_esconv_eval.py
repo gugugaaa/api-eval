@@ -1,0 +1,458 @@
+#!/usr/bin/env python3
+"""Annotate ESConv strategies through /v1/responses; resume in SQLite and export JSONL."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import math
+import os
+import sqlite3
+import time
+from collections import Counter
+from pathlib import Path
+
+from dotenv import load_dotenv
+from openai import AsyncOpenAI
+import yaml
+
+import evaluation
+from api_responses_eval import RateLimiter, output_text, reasoning_status, usage_values
+
+
+ROOT = Path(__file__).resolve().parent
+CONFIG_PATH = ROOT / "config.yaml"
+DEFAULT_INPUT = ROOT / "test_dataset" / "esconv.jsonl"
+DEFAULT_PROMPT = ROOT / "prompts" / "esconv_strategy_en.md"
+DEFAULT_DB = ROOT / "esconv_checkpoint.sqlite3"
+FIELDS = ("primary_strategy", "secondary_strategy", "tertiary_strategy")
+STRATEGIES = evaluation.STRATEGIES
+
+
+def load_inputs(path: Path, limit: int = 0) -> list[dict]:
+    if limit < 0:
+        raise ValueError("Limit must be nonnegative.")
+    rows = evaluation.read_records(path)
+    if limit:
+        rows = rows[:limit]
+    if not rows:
+        raise ValueError(f"No samples found: {path}")
+    for row in rows:
+        rid = str(row["id"])
+        if row.get("dataset", "esconv") != "esconv":
+            raise ValueError(f"{rid}: this evaluator only supports ESConv.")
+        for field in ("current_utterance", "reference_response"):
+            if not isinstance(row.get(field), str) or not row[field].strip():
+                raise ValueError(f"{rid}: {field} must be a nonempty string.")
+        history = row.get("dialogue_history")
+        if not isinstance(history, list) or any(
+            not isinstance(turn, dict) or turn.get("role") not in ("user", "assistant")
+            or not isinstance(turn.get("content"), str) for turn in history
+        ):
+            raise ValueError(f"{rid}: invalid dialogue_history.")
+        if "emotion" not in row:
+            raise ValueError(f"{rid}: missing source emotion label.")
+        gold = row.get("strategy")
+        if (not isinstance(gold, list) or not gold
+                or any(not isinstance(label, str) or label not in STRATEGIES for label in gold)
+                or len(set(gold)) != len(gold)):
+            raise ValueError(f"{rid}: gold strategy must contain distinct allowed labels.")
+        if row.get("audio_path") or row.get("video_path"):
+            raise ValueError(f"{rid}: this ESConv evaluator accepts text-only samples.")
+    return rows
+
+
+def make_system_prompt(path: Path, strategy_max_tokens: int, max_output_tokens: int) -> str:
+    # Replace named budgets without interpreting the literal JSON braces.
+    text = path.read_text(encoding="utf-8-sig")
+    for name, value in (("strategy_max_tokens", strategy_max_tokens), ("max_new_tokens", max_output_tokens)):
+        placeholder = "{" + name + "}"
+        if placeholder not in text:
+            raise ValueError(f"Prompt is missing budget placeholder {placeholder}.")
+        text = text.replace(placeholder, str(value))
+    return text
+
+
+def build_input(row: dict) -> str:
+    # Explicitly select fields so gold strategies and unrelated annotations never enter the request.
+    payload = {
+        "sample_id": str(row["id"]),
+        "topic": row.get("topic"),
+        "context": row.get("context"),
+        "dialogue_history": [{"role": turn["role"], "content": turn["content"]}
+                             for turn in row["dialogue_history"]],
+        "current_utterance": row["current_utterance"],
+        "emotion_label": {"value": row["emotion"], "source": "dataset_gold"},
+        "reference_response": row["reference_response"],
+        "available_current_utterance_media": {"audio": False, "video": False},
+    }
+    return (
+        "Label the primary strategy of reference_response and, only when necessary, "
+        "its secondary and tertiary strategies. Fill unused slots with null.\n"
+        + json.dumps(payload, ensure_ascii=False)
+    )
+
+
+def unique_object(pairs: list[tuple]) -> dict:
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"Duplicate JSON field: {key}.")
+        result[key] = value
+    return result
+
+
+def parse_annotation(raw: str, response_status: str | None = None) -> dict:
+    """Validate the complete object; invalid output contributes no labels to scoring."""
+    result = dict.fromkeys(FIELDS)
+    try:
+        if response_status not in (None, "completed"):
+            raise ValueError(f"Response did not complete: {response_status}.")
+        value = json.loads(raw, object_pairs_hook=unique_object)
+        if not isinstance(value, dict) or set(value) != set(FIELDS):
+            raise ValueError("Output must contain exactly the three strategy fields.")
+        if not isinstance(value["primary_strategy"], str) or value["primary_strategy"] not in STRATEGIES:
+            raise ValueError("primary_strategy must be an allowed strategy name.")
+        for field in FIELDS[1:]:
+            if value[field] is not None and (not isinstance(value[field], str) or value[field] not in STRATEGIES):
+                raise ValueError(f"{field} must be an allowed strategy name or JSON null.")
+        labels = [value[field] for field in FIELDS if value[field] is not None]
+        if len(labels) != len(set(labels)):
+            raise ValueError("Strategy labels must not repeat.")
+        if value["secondary_strategy"] is None and value["tertiary_strategy"] is not None:
+            raise ValueError("tertiary_strategy must be null when secondary_strategy is null.")
+        result.update(value)
+        result["parse_error"] = None
+    except (ValueError, TypeError) as exc:
+        result["parse_error"] = str(exc)
+    return result
+
+
+def open_db(path: Path, *, create: bool = True) -> sqlite3.Connection:
+    if not create and not path.is_file():
+        raise ValueError(f"Database not found: {path}")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    db = sqlite3.connect(path, timeout=30)
+    try:
+        tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if tables and tables != {"annotations"}:
+            raise ValueError("Incompatible database. Keep that file and use a new --db path.")
+        if "annotations" in tables:
+            info = list(db.execute("PRAGMA table_info(annotations)"))
+            if ({row[1] for row in info} != {"dataset", "sample_id", "status", "result_json"}
+                    or {row[1]: row[5] for row in info if row[5]} != {"dataset": 1, "sample_id": 2}):
+                raise ValueError("Incompatible annotations schema. Use a new --db path.")
+        elif not create:
+            raise ValueError("No annotations table found in the database.")
+        db.execute("PRAGMA journal_mode=WAL")
+        db.execute("PRAGMA synchronous=NORMAL")
+        db.execute("PRAGMA busy_timeout=30000")
+        db.execute("""CREATE TABLE IF NOT EXISTS annotations (
+            dataset TEXT NOT NULL, sample_id TEXT NOT NULL,
+            status TEXT NOT NULL, result_json TEXT NOT NULL,
+            PRIMARY KEY (dataset, sample_id))""")
+        db.commit()
+        return db
+    except BaseException:
+        db.close()
+        raise
+
+
+def check_paths(args) -> None:
+    protected = {args.input.resolve(), DEFAULT_PROMPT.resolve(), CONFIG_PATH.resolve(),
+                 (ROOT / ".env").resolve()}
+    if hasattr(args, "prompt"):
+        protected.add(args.prompt.resolve())
+    db_path = args.db.resolve()
+    if db_path in protected:
+        raise ValueError("Database must not overwrite input, prompt, config, or .env.")
+    if hasattr(args, "output"):
+        targets = [args.output.resolve(), args.metrics.resolve()]
+        protected.update((db_path, Path(str(db_path) + "-wal"), Path(str(db_path) + "-shm")))
+        if len(set(targets)) != 2 or any(path in protected for path in targets):
+            raise ValueError("Export paths must differ from each other and all source/database files.")
+
+
+async def generate(args) -> None:
+    check_paths(args)
+    load_dotenv(ROOT / ".env")
+    config = yaml.safe_load(CONFIG_PATH.read_text(encoding="utf-8")) or {}
+    base_url = args.base_url or os.getenv("BASE_URL")
+    api_key = args.api_key or os.getenv("API_KEY") or os.getenv("OPENAI_API_KEY")
+    model = args.model or os.getenv("MODEL")
+    if not base_url or not api_key or not model:
+        raise ValueError("Set BASE_URL, API_KEY, and MODEL in .env or pass command-line options.")
+    if not base_url.rstrip("/").endswith("/v1"):
+        raise ValueError("BASE_URL must end with /v1; the evaluator calls /responses.")
+    rpm = args.rpm if args.rpm is not None else int(config.get("rpm", 20))
+    concurrency = args.concurrency if args.concurrency is not None else int(config.get("concurrency", 4))
+    temperature = args.temperature if args.temperature is not None else float(config.get("temperature", 0.0))
+    top_p = args.top_p if args.top_p is not None else float(config.get("top_p", 1.0))
+    max_tokens = args.max_output_tokens if args.max_output_tokens is not None else int(config.get("max_output_tokens", 384))
+    if (rpm < 1 or concurrency < 1 or max_tokens < 1 or args.strategy_max_tokens < 1
+            or args.retries < 0 or args.limit < 0 or not math.isfinite(args.timeout) or args.timeout <= 0
+            or not math.isfinite(temperature) or not 0 <= temperature <= 2
+            or not math.isfinite(top_p) or not 0 < top_p <= 1):
+        raise ValueError("Invalid rate, concurrency, token budget, retry, timeout, limit, or sampling option.")
+    rows = load_inputs(args.input, args.limit)
+    system_prompt = make_system_prompt(args.prompt, args.strategy_max_tokens, max_tokens)
+    db = open_db(args.db)
+    counter = Counter()
+    in_flight = peak = 0
+    try:
+        completed = {row[0] for row in db.execute("SELECT sample_id FROM annotations WHERE dataset='esconv' AND status='success'")}
+        pending = [row for row in rows if str(row["id"]) not in completed]
+        skipped = len(rows) - len(pending)
+        print(f"Selected {len(rows)} samples: completed={skipped}, remaining={len(pending)}", flush=True)
+        if not pending:
+            return
+        limiter = RateLimiter(rpm)
+        semaphore = asyncio.Semaphore(concurrency)
+
+        async def one(row):
+            nonlocal in_flight, peak
+            async with semaphore:
+                started = time.perf_counter()
+                response = None
+                error = None
+                try:
+                    request = {
+                        "model": model,
+                        "input": [{"role": "system", "content": system_prompt},
+                                  {"role": "user", "content": build_input(row)}],
+                        "temperature": temperature, "top_p": top_p,
+                        "max_output_tokens": max_tokens, "reasoning": {"effort": "none"},
+                    }
+                    for attempt in range(args.retries + 1):
+                        await limiter.wait()
+                        in_flight += 1
+                        peak = max(peak, in_flight)
+                        try:
+                            response = await client.responses.create(**request)
+                            if getattr(response, "status", None) in ("failed", "cancelled"):
+                                raise RuntimeError(f"Response {response.status}: {getattr(response, 'error', None)}")
+                            break
+                        except Exception:
+                            if attempt == args.retries:
+                                raise
+                        finally:
+                            in_flight -= 1
+                        await asyncio.sleep(min(2 ** attempt, 30))
+                except Exception as exc:
+                    error = repr(exc)
+                status = "success" if response is not None and error is None else "error"
+                raw = output_text(response) if status == "success" else ""
+                api_status = getattr(response, "status", None)
+                parsed = parse_annotation(raw, api_status)
+                in_tok, cache_tok, out_tok, total_tok = usage_values(response)
+                record = {
+                    "id": str(row["id"]), "dataset": "esconv", "model": model,
+                    "gold": {"emotion": row["emotion"], "strategy": row["strategy"]},
+                    "prediction": raw, **parsed, "status": status, "error": error,
+                    "response_status": api_status,
+                    "input_tokens": in_tok, "cached_input_tokens": cache_tok,
+                    "output_tokens": out_tok, "total_tokens": total_tok,
+                    **reasoning_status(response), "latency_seconds": time.perf_counter() - started,
+                }
+                db.execute("""INSERT INTO annotations(dataset, sample_id, status, result_json) VALUES (?, ?, ?, ?)
+                    ON CONFLICT(dataset, sample_id) DO UPDATE SET status=excluded.status, result_json=excluded.result_json""",
+                           ("esconv", str(row["id"]), status, json.dumps(record, ensure_ascii=False)))
+                db.commit()
+                counter[status] += 1
+                counter["invalid"] += status == "success" and parsed["parse_error"] is not None
+                finished = skipped + counter["success"] + counter["error"]
+                if finished % 10 == 0 or finished == len(rows):
+                    print(f"Progress {finished}/{len(rows)}: new={counter['success']}, skipped={skipped}, "
+                          f"errors={counter['error']}, invalid={counter['invalid']}", flush=True)
+
+        async with AsyncOpenAI(api_key=api_key, base_url=base_url.rstrip("/"),
+                               max_retries=0, timeout=args.timeout) as client:
+            tasks = [asyncio.create_task(one(row)) for row in pending]
+            try:
+                await asyncio.gather(*tasks)
+            finally:
+                for task in tasks:
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+    finally:
+        db.close()
+    print(f"Database: {args.db}; completed={skipped + counter['success']}/{len(rows)}; "
+          f"errors={counter['error']}; invalid={counter['invalid']}; peak in-flight={peak}/{concurrency}")
+
+
+def percentage(numerator: int, denominator: int) -> float | None:
+    return 100 * numerator / denominator if denominator else None
+
+
+def score_rows(rows: list[dict], records: dict[str, dict]) -> dict:
+    """Use unordered gold sets; score missing/error/invalid predictions as empty sets."""
+    counts = Counter()
+    by_label = {label: Counter() for label in STRATEGIES}
+    by_size = {}
+    for row in rows:
+        record = records.get(str(row["id"]))
+        counts["selected"] += 1
+        valid = False
+        parsed = dict.fromkeys(FIELDS)
+        if record is None:
+            counts["missing"] += 1
+        else:
+            counts["recorded"] += 1
+            if record["status"] == "success":
+                counts["completed"] += 1
+                parsed = parse_annotation(record["prediction"], record.get("response_status"))
+                valid = parsed["parse_error"] is None
+                counts["invalid"] += not valid
+            else:
+                counts["errors"] += 1
+        counts["valid"] += valid
+        gold = set(row["strategy"])
+        predicted = {parsed[field] for field in FIELDS if valid and parsed[field] is not None}
+        counts["primary_hit"] += valid and parsed["primary_strategy"] in gold
+        counts["secondary_emitted"] += valid and parsed["secondary_strategy"] is not None
+        counts["tertiary_emitted"] += valid and parsed["tertiary_strategy"] is not None
+        group = by_size.setdefault(len(gold), Counter())
+        group["samples"] += 1
+        group["valid"] += valid
+        group["primary_hit"] += valid and parsed["primary_strategy"] in gold
+        # Gold sets larger than the three output slots are not truncated or scored as exact-match failures.
+        if len(gold) > 3:
+            counts["over_capacity"] += 1
+            continue
+        counts["set_samples"] += 1
+        exact = predicted == gold
+        counts["exact"] += exact
+        group["exact"] += exact
+        for label, values in by_label.items():
+            values["tp"] += label in gold and label in predicted
+            values["fp"] += label not in gold and label in predicted
+            values["fn"] += label in gold and label not in predicted
+            values["support"] += label in gold
+    per_label = {}
+    for label, values in by_label.items():
+        tp, fp, fn = values["tp"], values["fp"], values["fn"]
+        per_label[label] = {**dict(values),
+                            "precision": percentage(tp, tp + fp) or 0.0,
+                            "recall": percentage(tp, tp + fn) or 0.0,
+                            "f1": percentage(2 * tp, 2 * tp + fp + fn) or 0.0}
+    tp = sum(values["tp"] for values in by_label.values())
+    fp = sum(values["fp"] for values in by_label.values())
+    fn = sum(values["fn"] for values in by_label.values())
+    return {
+        "dataset": "esconv", "selected_samples": counts["selected"],
+        "recorded_samples": counts["recorded"], "missing_samples": counts["missing"],
+        "completed_samples": counts["completed"], "request_errors": counts["errors"],
+        "valid_samples": counts["valid"], "invalid_outputs": counts["invalid"],
+        "complete": counts["completed"] == counts["selected"],
+        "completion_rate": percentage(counts["completed"], counts["selected"]),
+        "format_accuracy": percentage(counts["valid"], counts["selected"]),
+        "primary_hit_samples": counts["primary_hit"],
+        "primary_set_hit_rate": percentage(counts["primary_hit"], counts["selected"]),
+        "secondary_emitted_samples": counts["secondary_emitted"],
+        "tertiary_emitted_samples": counts["tertiary_emitted"],
+        "set_metric_samples": counts["set_samples"],
+        "excluded_over_three_gold_samples": counts["over_capacity"],
+        "set_exact_match_samples": counts["exact"],
+        "set_exact_match_rate": percentage(counts["exact"], counts["set_samples"]),
+        "strategy_micro_precision": percentage(tp, tp + fp) or 0.0,
+        "strategy_micro_recall": percentage(tp, tp + fn) or 0.0,
+        "strategy_micro_f1": percentage(2 * tp, 2 * tp + fp + fn) or 0.0,
+        "strategy_macro_f1": sum(values["f1"] for values in per_label.values()) / len(STRATEGIES)
+                             if counts["set_samples"] else None,
+        "by_gold_label_count": {str(size): {
+            "samples": group["samples"], "valid_samples": group["valid"],
+            "primary_set_hit_rate": percentage(group["primary_hit"], group["samples"]),
+            "set_exact_match_rate": percentage(group["exact"], group["samples"]) if size <= 3 else None,
+        } for size, group in sorted(by_size.items())},
+        "per_strategy": per_label,
+        "scoring_notes": {
+            "scale": "All rates, precision, recall, and F1 values are percentages.",
+            "primary": "Gold labels are unordered; a primary hit means membership, not ranking accuracy.",
+            "invalid": "Missing, failed, or invalid outputs contribute no predicted labels and stay in denominators.",
+            "sets": "All set and per-strategy metrics exclude gold sets larger than three; primary hits include them.",
+            "macro": "Macro-F1 averages all eight strategies; zero denominators give zero.",
+            "emotion": "Source label only; neither predicted nor scored.",
+        },
+    }
+
+
+def export(args) -> None:
+    check_paths(args)
+    rows = load_inputs(args.input, args.limit)
+    source = {str(row["id"]): row for row in rows}
+    all_source_ids = {str(row["id"]) for row in evaluation.read_records(args.input)}
+    db = open_db(args.db, create=False)
+    try:
+        saved = list(db.execute("SELECT dataset, sample_id, status, result_json FROM annotations"))
+    finally:
+        db.close()
+    records = {}
+    for dataset, rid, status, serialized in saved:
+        if dataset != "esconv" or rid not in all_source_ids:
+            raise ValueError(f"Cached sample is absent from ESConv input: {dataset}/{rid}.")
+        if rid not in source:
+            continue
+        record = json.loads(serialized)
+        if record.get("id") != rid or record.get("dataset") != dataset or record.get("status") != status:
+            raise ValueError(f"{rid}: database key/status does not match result_json.")
+        expected_gold = {"emotion": source[rid]["emotion"], "strategy": source[rid]["strategy"]}
+        if record.get("gold") != expected_gold:
+            raise ValueError(f"{rid}: source gold changed; use the original input or a new database.")
+        records[rid] = record
+    if not records:
+        raise ValueError("No recorded samples in the selected scope.")
+    results = score_rows(rows, records)
+    lines = [json.dumps(records[str(row["id"])], ensure_ascii=False) for row in rows if str(row["id"]) in records]
+    evaluation.write_text_atomic(args.output, "\n".join(lines) + "\n")
+    evaluation.write_text_atomic(args.metrics, json.dumps(results, ensure_ascii=False, indent=2) + "\n")
+    print(f"Scope: selected={results['selected_samples']}, recorded={results['recorded_samples']}, "
+          f"missing={results['missing_samples']}, errors={results['request_errors']}, invalid={results['invalid_outputs']}")
+    for name in ("primary_set_hit_rate", "set_exact_match_rate", "strategy_micro_f1", "strategy_macro_f1"):
+        value = results[name]
+        print(f"{name}: {value:.2f}%" if value is not None else f"{name}: n/a")
+    print(f"Exported {len(lines)} records: {args.output}\nMetrics: {args.metrics}")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest="command", required=True)
+    run = sub.add_parser("run", help="Annotate missing samples and checkpoint each result")
+    ex = sub.add_parser("export", help="Export recorded samples and score the selected input scope")
+    for command in (run, ex):
+        command.add_argument("--input", type=Path, default=DEFAULT_INPUT)
+        command.add_argument("--db", type=Path, default=DEFAULT_DB)
+        command.add_argument("--limit", type=int, default=0, help="First N input rows; 0 selects all. Use the same limit for pilot run/export.")
+    run.add_argument("--prompt", type=Path, default=DEFAULT_PROMPT)
+    run.add_argument("--base-url", default=None)
+    run.add_argument("--api-key", default=None)
+    run.add_argument("--model", default=None)
+    run.add_argument("--rpm", type=int, default=None)
+    run.add_argument("--concurrency", type=int, default=None)
+    run.add_argument("--temperature", type=float, default=None)
+    run.add_argument("--top-p", type=float, default=None)
+    run.add_argument("--max-output-tokens", type=int, default=None)
+    run.add_argument("--strategy-max-tokens", type=int, default=24, help="Per-value prompt budget; no local tokenizer is loaded")
+    run.add_argument("--retries", type=int, default=4)
+    run.add_argument("--timeout", type=float, default=300)
+    run.set_defaults(func=lambda args: asyncio.run(generate(args)))
+    ex.add_argument("--output", type=Path, default=ROOT / "results" / "esconv_teacher" / "predictions.jsonl")
+    ex.add_argument("--metrics", type=Path, default=ROOT / "results" / "esconv_teacher" / "evaluation.json")
+    ex.set_defaults(func=export)
+    return parser
+
+
+def main() -> None:
+    parser = build_parser()
+    args = parser.parse_args()
+    try:
+        args.func(args)
+    except (ValueError, OSError, sqlite3.Error) as exc:
+        parser.exit(1, f"Error: {exc}\n")
+    except KeyboardInterrupt:
+        parser.exit(130, "Interrupted. Committed samples are preserved; rerun the same command to resume.\n")
+
+
+if __name__ == "__main__":
+    main()
