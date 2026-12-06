@@ -1,5 +1,5 @@
 rpm: 30
-concurrency: 6
+concurrency: 5
 video_max_pixels: 50176
 fps_max_frames: 4
 max_output_tokens: 384

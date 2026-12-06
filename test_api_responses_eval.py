@@ -14,6 +14,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import api_responses_eval as evaluator
+import api_backend
 import evaluation
 
 
@@ -163,6 +164,7 @@ class CheckpointFlowTests(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
         self.args = argparse.Namespace(
+            api_type="responses",
             base_url="https://example.invalid/v1", api_key="test-key", model="fixed-model",
             temperature=None, top_p=None, rpm=600000, concurrency=2,
             video_frames=None, max_output_tokens=None, limit=0, dataset=None,
@@ -199,7 +201,7 @@ class CheckpointFlowTests(unittest.TestCase):
             return [json.loads(row[0]) for row in db.execute("SELECT result_json FROM responses ORDER BY sample_id")]
 
     def run_generate(self, handler):
-        with patch.object(evaluator, "AsyncOpenAI", return_value=self.client(handler)), contextlib.redirect_stdout(io.StringIO()):
+        with patch.object(api_backend, "AsyncOpenAI", return_value=self.client(handler)), contextlib.redirect_stdout(io.StringIO()):
             asyncio.run(evaluator.generate(self.args))
 
     def test_resume_retries_errors_and_skips_success_before_media_preparation(self):
@@ -239,7 +241,7 @@ class CheckpointFlowTests(unittest.TestCase):
         self.assertEqual(records[0]["reasoning_tokens"], 0)
         self.assertNotIn("prompt_sha256", records[0])
         self.assertNotIn("eval_response", records[0])
-        with patch.object(evaluator, "AsyncOpenAI") as factory, contextlib.redirect_stdout(io.StringIO()):
+        with patch.object(api_backend, "AsyncOpenAI") as factory, contextlib.redirect_stdout(io.StringIO()):
             asyncio.run(evaluator.generate(self.args))
         factory.assert_not_called()
 
@@ -278,7 +280,7 @@ class CheckpointFlowTests(unittest.TestCase):
                     await blocked.wait()
                 return self.response()
 
-            with patch.object(evaluator, "AsyncOpenAI", return_value=self.client(create)):
+            with patch.object(api_backend, "AsyncOpenAI", return_value=self.client(create)):
                 task = asyncio.create_task(evaluator.generate(self.args))
                 try:
                     await asyncio.wait_for(reached_d.wait(), timeout=5)

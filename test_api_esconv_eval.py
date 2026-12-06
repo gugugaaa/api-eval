@@ -12,6 +12,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import api_esconv_eval as evaluator
+import api_backend
 
 
 def annotation(primary="Question", secondary=None, tertiary=None):
@@ -86,6 +87,7 @@ class CheckpointTests(unittest.TestCase):
         self.args = evaluator.build_parser().parse_args([
             "run", "--input", str(self.input), "--db", str(self.root / "cache.sqlite3"),
             "--base-url", "https://example.invalid/v1", "--api-key", "fake-key", "--model", "fixed-model",
+            "--api-type", "responses",
             "--rpm", "600000", "--concurrency", "2", "--retries", "0",
         ])
         self.export_args = evaluator.build_parser().parse_args([
@@ -117,7 +119,7 @@ class CheckpointTests(unittest.TestCase):
         return context
 
     def run_generate(self, handler):
-        with patch.object(evaluator, "AsyncOpenAI", return_value=self.client(handler)), contextlib.redirect_stdout(io.StringIO()):
+        with patch.object(api_backend, "AsyncOpenAI", return_value=self.client(handler)), contextlib.redirect_stdout(io.StringIO()):
             asyncio.run(evaluator.generate(self.args))
 
     def records(self):
@@ -159,7 +161,7 @@ class CheckpointTests(unittest.TestCase):
         self.run_generate(resume)
         self.assertEqual(calls, ["z"])
         self.assertEqual(len(self.records()), 4)
-        with patch.object(evaluator, "AsyncOpenAI") as factory, contextlib.redirect_stdout(io.StringIO()):
+        with patch.object(api_backend, "AsyncOpenAI") as factory, contextlib.redirect_stdout(io.StringIO()):
             asyncio.run(evaluator.generate(self.args))
         factory.assert_not_called()
         with contextlib.closing(sqlite3.connect(self.args.db)) as db:
@@ -215,7 +217,7 @@ class CheckpointTests(unittest.TestCase):
                     await blocked.wait()
                 return self.response()
 
-            with patch.object(evaluator, "AsyncOpenAI", return_value=self.client(create)):
+            with patch.object(api_backend, "AsyncOpenAI", return_value=self.client(create)):
                 task = asyncio.create_task(evaluator.generate(self.args))
                 try:
                     await asyncio.wait_for(reached_d.wait(), 5)
@@ -284,7 +286,7 @@ class CheckpointTests(unittest.TestCase):
     def test_input_preflight_rejects_bad_gold_before_api_or_database(self):
         self.rows[0]["strategy"] = ["Unknown"]
         self.write_input()
-        with patch.object(evaluator, "AsyncOpenAI") as factory:
+        with patch.object(api_backend, "AsyncOpenAI") as factory:
             with self.assertRaisesRegex(ValueError, "gold strategy"):
                 asyncio.run(evaluator.generate(self.args))
         factory.assert_not_called()

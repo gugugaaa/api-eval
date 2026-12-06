@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate, resume, and export predictions through an OpenAI-compatible /v1/responses API."""
+"""Generate, resume, and export predictions through Responses, Chat Completions, or Gemini."""
 
 from __future__ import annotations
 
@@ -18,9 +18,11 @@ from urllib.parse import urlparse
 ROOT = Path(__file__).resolve().parent
 
 from dotenv import load_dotenv
-from openai import AsyncOpenAI
 import yaml
 import evaluation
+from api_backend import (
+    APIBackend, API_TYPES, api_type_value, output_text, reasoning_status, usage_values, validate_connection,
+)
 
 
 DATA_DIR = ROOT / "test_dataset"
@@ -192,54 +194,14 @@ class RateLimiter:
             await asyncio.sleep(delay)
 
 
-def usage_values(response) -> tuple[int | None, int | None, int | None, int | None]:
-    usage = getattr(response, "usage", None)
-    if usage is None:
-        return None, None, None, None
-    details = getattr(usage, "input_tokens_details", None)
-    return (
-        getattr(usage, "input_tokens", None),
-        getattr(details, "cached_tokens", None) if details else None,
-        getattr(usage, "output_tokens", None),
-        getattr(usage, "total_tokens", None),
-    )
-
-
-def reasoning_status(response) -> dict:
-    usage = getattr(response, "usage", None)
-    details = getattr(usage, "output_tokens_details", None) if usage else None
-    reasoning_tokens = getattr(details, "reasoning_tokens", None) if details else None
-    reasoning_items = [item for item in (getattr(response, "output", []) or [])
-                       if getattr(item, "type", "") == "reasoning"]
-    exposed_reasoning = any(getattr(item, "summary", None) or getattr(item, "content", None)
-                            for item in reasoning_items)
-    confirmed = reasoning_tokens == 0 and not reasoning_items
-    return {"reasoning_tokens": reasoning_tokens, "reasoning_items": len(reasoning_items),
-            "reasoning_content_exposed": bool(exposed_reasoning), "thinking_disabled_confirmed": confirmed}
-
-
-def output_text(response) -> str:
-    direct = getattr(response, "output_text", None)
-    if direct:
-        return direct
-    chunks = []
-    for item in getattr(response, "output", []) or []:
-        for part in getattr(item, "content", []) or []:
-            if getattr(part, "type", "") == "output_text":
-                chunks.append(getattr(part, "text", ""))
-    return "\n".join(chunks)
-
-
 async def generate(args):
     load_dotenv(ROOT / ".env")
     config = yaml.safe_load(CONFIG_PATH.read_text(encoding="utf-8")) or {}
     base_url = args.base_url or os.getenv("BASE_URL")
     api_key = args.api_key or os.getenv("API_KEY") or os.getenv("OPENAI_API_KEY")
     model = args.model or os.getenv("MODEL")
-    if not base_url or not api_key or not model:
-        raise SystemExit("Set BASE_URL, API_KEY, and MODEL in .env or pass command-line options.")
-    if not base_url.rstrip("/").endswith("/v1"):
-        raise SystemExit("BASE_URL should end with /v1 (the evaluator calls /responses).")
+    api_type = api_type_value(getattr(args, "api_type", None) or os.getenv("API_TYPE"))
+    validate_connection(base_url, api_key, model)
     temperature = args.temperature if args.temperature is not None else float(config.get("temperature", 0.0))
     top_p = args.top_p if args.top_p is not None else float(config.get("top_p", 1.0))
     rpm = args.rpm if args.rpm is not None else int(config.get("rpm", 20))
@@ -287,14 +249,13 @@ async def generate(args):
                 video = local_media(row.get("video_path"))
                 content = await asyncio.to_thread(response_input, prompt, audio, video, video_frames, video_max_pixels)
                 request = {"model": model, "input": [{"role": "user", "content": content}],
-                           "temperature": temperature, "top_p": top_p, "max_output_tokens": max_output_tokens,
-                           "reasoning": {"effort": "none"}}
+                           "temperature": temperature, "top_p": top_p, "max_output_tokens": max_output_tokens}
                 for attempt in range(args.retries + 1):
                     await limiter.wait()
                     in_flight += 1
                     peak_in_flight = max(peak_in_flight, in_flight)
                     try:
-                        response = await client.responses.create(**request)
+                        response = await client.create(**request)
                         if getattr(response, "status", None) in ("failed", "cancelled"):
                             raise RuntimeError(f"Response {response.status}: {getattr(response, 'error', None)}")
                         break
@@ -311,6 +272,9 @@ async def generate(args):
             in_tok, cache_tok, out_tok, total_tok = usage_values(response)
             record = {"id": str(row["id"]), "dataset": row["dataset"],
                       "prediction": output_text(response) if status == "success" else "", "status": status, "error": error,
+                      "api_type": api_type, "model": model,
+                      "response_status": getattr(response, "status", None),
+                      "finish_reason": getattr(response, "finish_reason", None),
                       "input_tokens": in_tok, "cached_input_tokens": cache_tok,
                       "output_tokens": out_tok, "total_tokens": total_tok,
                       **reasoning_status(response), "latency_seconds": time.perf_counter() - started}
@@ -324,7 +288,7 @@ async def generate(args):
                 print(f"Progress {finished}/{len(rows)}: new={counter['success']}, skipped={skipped}, errors={counter['error']}", flush=True)
 
     try:
-        async with AsyncOpenAI(api_key=api_key, base_url=base_url.rstrip("/"), max_retries=0, timeout=args.timeout) as client:
+        async with APIBackend(api_type=api_type, api_key=api_key, base_url=base_url, timeout=args.timeout) as client:
             tasks = [asyncio.create_task(one(row)) for row in pending]
             try:
                 await asyncio.gather(*tasks)
@@ -374,6 +338,7 @@ def main():
     run.add_argument("--text-only", action="store_true", help="Capability test only: omit audio/video from requests")
     run.add_argument("--no-audio", action="store_true", help="Capability test: omit audio but preserve video frames")
     run.add_argument("--base-url", default=None)
+    run.add_argument("--api-type", choices=API_TYPES, default=None, help="Override API_TYPE in .env")
     run.add_argument("--api-key", default=None)
     run.add_argument("--model", default=None)
     run.add_argument("--rpm", type=int, default=None)
