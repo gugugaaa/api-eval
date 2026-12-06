@@ -238,7 +238,7 @@ class CheckpointTests(unittest.TestCase):
         self.run_generate(resume)
         self.assertCountEqual(calls, ["z", "d"])
 
-    def test_export_keeps_source_order_errors_and_missing_denominator(self):
+    def test_export_excludes_request_errors_but_scores_missing_samples(self):
         self.args.limit = 3
 
         async def create(**request):
@@ -247,15 +247,21 @@ class CheckpointTests(unittest.TestCase):
             return self.response()
 
         self.run_generate(create)
-        with contextlib.redirect_stdout(io.StringIO()):
+        summary = io.StringIO()
+        with contextlib.redirect_stdout(summary):
             evaluator.export(self.export_args)
+        self.assertIn("excluded 1 request errors", summary.getvalue())
         exported = [json.loads(line) for line in self.export_args.output.read_text(encoding="utf-8").splitlines()]
-        self.assertEqual([row["id"] for row in exported], ["z", "a", "c"])
-        self.assertEqual(exported[1]["status"], "error")
+        self.assertEqual([row["id"] for row in exported], ["z", "c"])
+        self.assertTrue(all(row["status"] == "success" for row in exported))
         metrics = json.loads(self.export_args.metrics.read_text(encoding="utf-8"))
         self.assertEqual(metrics["missing_samples"], 1)
         self.assertEqual(metrics["request_errors"], 1)
-        self.assertEqual(metrics["primary_set_hit_rate"], 50)
+        self.assertEqual(metrics["scored_samples"], 3)
+        self.assertAlmostEqual(metrics["format_accuracy"], 200 / 3)
+        self.assertAlmostEqual(metrics["primary_set_hit_rate"], 200 / 3)
+        self.assertAlmostEqual(metrics["completion_rate"], 200 / 3)
+        self.assertEqual(metrics["strategy_micro_f1"], 80)
         self.assertFalse(metrics["complete"])
         self.assertEqual(metrics, evaluator.score_rows(self.rows, self.records()))
         self.export_args.limit = 1
@@ -264,6 +270,29 @@ class CheckpointTests(unittest.TestCase):
         pilot = json.loads(self.export_args.metrics.read_text(encoding="utf-8"))
         self.assertEqual(pilot["primary_set_hit_rate"], 100)
         self.assertTrue(pilot["complete"])
+
+    def test_all_request_errors_have_no_prediction_metric_denominator(self):
+        rows = [{"id": "a", "strategy": ["Question"]}]
+        records = {"a": {"status": "error", "prediction": ""}}
+        scores = evaluator.score_rows(rows, records)
+        self.assertEqual(scores["request_errors"], 1)
+        self.assertEqual(scores["scored_samples"], 0)
+        self.assertIsNone(scores["format_accuracy"])
+        self.assertIsNone(scores["primary_set_hit_rate"])
+        self.assertIsNone(scores["completion_rate"])
+
+    def test_export_requires_a_successful_prediction(self):
+        self.args.limit = 1
+
+        async def create(**request):
+            raise RuntimeError("request failed")
+
+        self.run_generate(create)
+        with contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaisesRegex(ValueError, "No successful predictions"):
+                evaluator.export(self.export_args)
+        self.assertFalse(self.export_args.output.exists())
+        self.assertFalse(self.export_args.metrics.exists())
 
     def test_incompatible_db_and_path_collisions_preserve_sources(self):
         with contextlib.closing(sqlite3.connect(self.args.db)) as db:

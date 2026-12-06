@@ -312,9 +312,8 @@ class CheckpointFlowTests(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()):
             evaluator.export(self.export_args)
         predictions = evaluation.read_predictions(self.export_args.output)
-        self.assertEqual([row["id"] for row in predictions], ["a", "b", "c", "d"])
-        self.assertEqual(predictions[-1]["status"], "error")
-        self.assertEqual(predictions[-1]["prediction"], "")
+        self.assertEqual([row["id"] for row in predictions], ["a", "b", "c"])
+        self.assertTrue(all(row["status"] == "success" for row in predictions))
         output = self.root / "standalone.json"
         result = subprocess.run([sys.executable, str(Path(evaluation.__file__)),
                                  "--predictions", str(self.export_args.output), "--data-dir", str(self.data),
@@ -322,8 +321,18 @@ class CheckpointFlowTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         exported = json.loads(self.export_args.metrics.read_text(encoding="utf-8"))
         self.assertEqual(exported, json.loads(output.read_text(encoding="utf-8")))
-        self.assertEqual(exported["overall"]["n_samples"], 4)
+        self.assertEqual(exported["overall"]["n_samples"], 3)
         self.assertEqual(exported["overall"]["response_metric_samples"], 3)
+
+    def test_export_requires_at_least_one_success(self):
+        async def create(**request):
+            raise RuntimeError("API failure")
+
+        self.run_generate(create)
+        with contextlib.redirect_stdout(io.StringIO()), self.assertRaisesRegex(SystemExit, "No successful predictions"):
+            evaluator.export(self.export_args)
+        self.assertFalse(self.export_args.output.exists())
+        self.assertFalse(self.export_args.metrics.exists())
 
     def test_old_database_is_rejected_without_losing_rows(self):
         with contextlib.closing(sqlite3.connect(self.args.db)) as db:

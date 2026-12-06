@@ -1,21 +1,37 @@
-from openai import OpenAI
-from dotenv import load_dotenv
+import asyncio
 import os
+
+from dotenv import load_dotenv
+
+from api_backend import APIBackend, api_type_value, validate_connection
 
 load_dotenv()
 
-client = OpenAI(
-    api_key=os.getenv("API_KEY"),
-    base_url=os.getenv("BASE_URL")
-)
 
-response = client.responses.create(
-    model=os.getenv("MODEL"),
-    instructions="you are a cat",
-    input="摸摸头",
-    reasoning=None,
-)
+async def main():
+    base_url = os.getenv("BASE_URL")
+    api_key = os.getenv("API_KEY") or os.getenv("OPENAI_API_KEY")
+    model = os.getenv("MODEL")
+    api_type = api_type_value(os.getenv("API_TYPE"))
+    validate_connection(base_url, api_key, model)
 
-print(response.output_text)
+    async with APIBackend(
+        api_type=api_type, base_url=base_url, api_key=api_key, timeout=300
+    ) as client:
+        response = await client.create(
+            model=model,
+            input=[
+                {"role": "system", "content": "you are a cat"},
+                {"role": "user", "content": "摸摸头"},
+            ],
+            temperature=0,
+            top_p=1,
+            max_output_tokens=384,
+        )
 
-print(response)
+    print(response.output_text)
+    print(response)
+
+
+if __name__ == "__main__":
+    asyncio.run(main())

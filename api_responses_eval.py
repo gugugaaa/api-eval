@@ -316,13 +316,19 @@ def export(args):
         db.close()
     if not lines:
         raise SystemExit("No predictions recorded yet.")
-    predictions = [json.loads(line) for line in lines]
+    records = [(line, json.loads(line)) for line in lines]
+    successful_records = [(line, prediction) for line, prediction in records
+                          if prediction.get("status") == "success"]
+    if not successful_records:
+        raise SystemExit("No successful predictions recorded yet.")
+    successful_lines = [line for line, _ in successful_records]
+    predictions = [prediction for _, prediction in successful_records]
     results = evaluation.score_rows(predictions, evaluation.load_gold(DATA_DIR))
-    evaluation.write_text_atomic(args.output, "\n".join(lines) + "\n")
+    evaluation.write_text_atomic(args.output, "\n".join(successful_lines) + "\n")
     evaluation.write_text_atomic(args.metrics, json.dumps(results, ensure_ascii=False, indent=2) + "\n")
     print(evaluation.markdown_table(results))
-    errors = sum(row["status"] != "success" for row in predictions)
-    print(f"Exported {len(lines)} recorded samples ({errors} errors): {args.output}")
+    excluded = len(records) - len(successful_records)
+    print(f"Exported {len(successful_records)} successful samples; excluded {excluded} failed samples: {args.output}")
     print(f"Evaluation: {args.metrics}")
 
 

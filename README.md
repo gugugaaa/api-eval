@@ -36,19 +36,22 @@ regenerated. Interruptions preserve committed rows; uncommitted requests may rep
 One database corresponds to fixed input, API type, provider, model, parameters, and prompt; use a new
 `--db` when changing these. The response evaluator's database is incompatible.
 
-`export` writes recorded results in input order, including errors, to
+`export` writes only successful results in input order to
 `results/esconv_teacher/predictions.jsonl`, and scores to
 `results/esconv_teacher/evaluation.json`. Each JSONL row includes raw `prediction`,
-the three parsed slots, `parse_error`, request status/error, source gold labels,
-token usage, reasoning diagnostics, and latency. Files are replaced atomically.
+the three parsed slots, `parse_error`, source gold labels, token usage, reasoning
+diagnostics, and latency. Request errors remain in the checkpoint and are reported
+in the metrics, but are omitted from predictions and prediction-metric denominators.
+Files are replaced atomically.
 The teacher's JSON parser and scoring live in `api_esconv_eval.py`; do not pass
 these records to the response-generation XML scorer in `evaluation.py`.
 
-Use the same `--input` and `--limit` for a pilot run and export. Metrics cover the
-selected input scope, including missing, failed, and invalid samples as empty
-predictions. The JSONL contains only recorded rows; counts explicitly expose
-missing rows. `complete` means all selected API requests completed, not that all
-annotations were valid. Inspect `invalid_outputs` separately.
+Use the same `--input` and `--limit` for a pilot run and export. Prediction-quality
+metrics and `completion_rate` exclude request errors from their denominators;
+missing and invalid samples remain in quality metrics as empty predictions.
+`complete` still indicates whether every selected sample completed successfully.
+The JSONL contains successful recorded rows, including invalid model outputs;
+inspect `invalid_outputs` separately.
 
 All metrics are percentages. Primary set hit rate checks membership in the
 unordered gold list; it does not measure ranking accuracy. Set exact match,
@@ -99,7 +102,7 @@ cd E:\LearnProjects\vllm-local-workspace\外部评测
 
 默认数据库是 `checkpoint.sqlite3`。再次执行同一条 `run` 命令会跳过成功样本，重试失败和未处理样本。去掉 `--limit 30` 即可补跑全部剩余样本；`--dataset ed` 可只跑一个数据集。日志显示本次选中的总数、已完成数和错误数。
 
-`export` 输出已落盘记录的快照，保留失败项及其错误信息，并直接调用 `evaluation.py` 生成评测 JSON。默认输出为仓库根目录的 `predictions.jsonl` 和 `evaluation.json`。未跑完时导出的是阶段性结果，最终交付前应确认运行摘要中成功数等于选中总数、错误数为零。
+`export` 只导出成功返回的记录，并只以这些记录计算评测指标；失败项不会写入预测文件或计入分母，导出摘要会报告排除的失败数。默认输出为仓库根目录的 `predictions.jsonl` 和 `evaluation.json`。未跑完时导出的是阶段性结果，最终交付前应确认运行摘要中成功数等于选中总数、错误数为零。
 
 ## 多模态与思考
 

@@ -379,7 +379,7 @@ def percentage(numerator: int, denominator: int) -> float | None:
 
 
 def score_rows(rows: list[dict], records: dict[str, dict]) -> dict:
-    """Use unordered gold sets; score missing/error/invalid predictions as empty sets."""
+    """Score unordered gold sets, excluding request errors from prediction metrics."""
     counts = Counter()
     by_label = {label: Counter() for label in STRATEGIES}
     by_size = {}
@@ -387,6 +387,7 @@ def score_rows(rows: list[dict], records: dict[str, dict]) -> dict:
         record = records.get(str(row["id"]))
         counts["selected"] += 1
         valid = False
+        request_error = False
         parsed = dict.fromkeys(FIELDS)
         if record is None:
             counts["missing"] += 1
@@ -399,6 +400,10 @@ def score_rows(rows: list[dict], records: dict[str, dict]) -> dict:
                 counts["invalid"] += not valid
             else:
                 counts["errors"] += 1
+                request_error = True
+        if request_error:
+            continue
+        counts["scored"] += 1
         counts["valid"] += valid
         gold = set(row["strategy"])
         predicted = {parsed[field] for field in FIELDS if valid and parsed[field] is not None}
@@ -436,12 +441,13 @@ def score_rows(rows: list[dict], records: dict[str, dict]) -> dict:
         "dataset": "esconv", "selected_samples": counts["selected"],
         "recorded_samples": counts["recorded"], "missing_samples": counts["missing"],
         "completed_samples": counts["completed"], "request_errors": counts["errors"],
-        "valid_samples": counts["valid"], "invalid_outputs": counts["invalid"],
+        "scored_samples": counts["scored"], "valid_samples": counts["valid"],
+        "invalid_outputs": counts["invalid"],
         "complete": counts["completed"] == counts["selected"],
-        "completion_rate": percentage(counts["completed"], counts["selected"]),
-        "format_accuracy": percentage(counts["valid"], counts["selected"]),
+        "completion_rate": percentage(counts["completed"], counts["scored"]),
+        "format_accuracy": percentage(counts["valid"], counts["scored"]),
         "primary_hit_samples": counts["primary_hit"],
-        "primary_set_hit_rate": percentage(counts["primary_hit"], counts["selected"]),
+        "primary_set_hit_rate": percentage(counts["primary_hit"], counts["scored"]),
         "secondary_emitted_samples": counts["secondary_emitted"],
         "tertiary_emitted_samples": counts["tertiary_emitted"],
         "set_metric_samples": counts["set_samples"],
@@ -462,8 +468,8 @@ def score_rows(rows: list[dict], records: dict[str, dict]) -> dict:
         "scoring_notes": {
             "scale": "All rates, precision, recall, and F1 values are percentages.",
             "primary": "Gold labels are unordered; a primary hit means membership, not ranking accuracy.",
-            "invalid": "Missing, failed, or invalid outputs contribute no predicted labels and stay in denominators.",
-            "sets": "All set and per-strategy metrics exclude gold sets larger than three; primary hits include them.",
+            "invalid": "Missing and invalid outputs contribute no predicted labels and stay in denominators; request errors are excluded from prediction metrics.",
+            "sets": "Set and per-strategy metrics exclude request errors and gold sets larger than three; primary hits include larger sets.",
             "macro": "Macro-F1 averages all eight strategies; zero denominators give zero.",
             "emotion": "Source label only; neither predicted nor scored.",
         },
@@ -495,8 +501,13 @@ def export(args) -> None:
         records[rid] = record
     if not records:
         raise ValueError("No recorded samples in the selected scope.")
+    successful_records = {rid: record for rid, record in records.items()
+                          if record.get("status") == "success"}
+    if not successful_records:
+        raise ValueError("No successful predictions in the selected scope.")
     results = score_rows(rows, records)
-    lines = [json.dumps(records[str(row["id"])], ensure_ascii=False) for row in rows if str(row["id"]) in records]
+    lines = [json.dumps(successful_records[str(row["id"])], ensure_ascii=False)
+             for row in rows if str(row["id"]) in successful_records]
     evaluation.write_text_atomic(args.output, "\n".join(lines) + "\n")
     evaluation.write_text_atomic(args.metrics, json.dumps(results, ensure_ascii=False, indent=2) + "\n")
     print(f"Scope: selected={results['selected_samples']}, recorded={results['recorded_samples']}, "
@@ -504,7 +515,8 @@ def export(args) -> None:
     for name in ("primary_set_hit_rate", "set_exact_match_rate", "strategy_micro_f1", "strategy_macro_f1"):
         value = results[name]
         print(f"{name}: {value:.2f}%" if value is not None else f"{name}: n/a")
-    print(f"Exported {len(lines)} records: {args.output}\nMetrics: {args.metrics}")
+    print(f"Exported {len(lines)} successful records; excluded {results['request_errors']} request errors: "
+          f"{args.output}\nMetrics: {args.metrics}")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -530,8 +542,8 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--retries", type=int, default=4)
     run.add_argument("--timeout", type=float, default=300)
     run.set_defaults(func=lambda args: asyncio.run(generate(args)))
-    ex.add_argument("--output", type=Path, default=ROOT / "results" / "esconv_teacher" / "predictions.jsonl")
-    ex.add_argument("--metrics", type=Path, default=ROOT / "results" / "esconv_teacher" / "evaluation.json")
+    ex.add_argument("--output", type=Path, default=ROOT / "esconv_predictions.jsonl")
+    ex.add_argument("--metrics", type=Path, default=ROOT / "esconv_evaluation.json")
     ex.set_defaults(func=export)
     return parser
 
