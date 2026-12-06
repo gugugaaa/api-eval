@@ -47,9 +47,11 @@ The teacher's JSON parser and scoring live in `api_esconv_eval.py`; do not pass
 these records to the response-generation XML scorer in `evaluation.py`.
 
 Use the same `--input` and `--limit` for a pilot run and export. Prediction-quality
-metrics and `completion_rate` exclude request errors from their denominators;
-missing and invalid samples remain in quality metrics as empty predictions.
-`complete` still indicates whether every selected sample completed successfully.
+metrics use only successful API predictions; request errors and samples without a
+record are excluded. Successful but invalid outputs remain in quality metrics as
+empty predictions. `completion_rate` is successful API predictions divided by all
+selected samples, and `complete` indicates whether every selected sample completed
+successfully.
 The JSONL contains successful recorded rows, including invalid model outputs;
 inspect `invalid_outputs` separately.
 

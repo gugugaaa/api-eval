@@ -238,7 +238,7 @@ class CheckpointTests(unittest.TestCase):
         self.run_generate(resume)
         self.assertCountEqual(calls, ["z", "d"])
 
-    def test_export_excludes_request_errors_but_scores_missing_samples(self):
+    def test_export_excludes_request_errors_and_missing_samples_from_metrics(self):
         self.args.limit = 3
 
         async def create(**request):
@@ -257,11 +257,14 @@ class CheckpointTests(unittest.TestCase):
         metrics = json.loads(self.export_args.metrics.read_text(encoding="utf-8"))
         self.assertEqual(metrics["missing_samples"], 1)
         self.assertEqual(metrics["request_errors"], 1)
-        self.assertEqual(metrics["scored_samples"], 3)
-        self.assertAlmostEqual(metrics["format_accuracy"], 200 / 3)
-        self.assertAlmostEqual(metrics["primary_set_hit_rate"], 200 / 3)
-        self.assertAlmostEqual(metrics["completion_rate"], 200 / 3)
-        self.assertEqual(metrics["strategy_micro_f1"], 80)
+        self.assertEqual(metrics["selected_samples"], 4)
+        self.assertEqual(metrics["scored_samples"], 2)
+        self.assertEqual(metrics["valid_samples"], 2)
+        self.assertEqual(metrics["set_metric_samples"], 2)
+        self.assertEqual(metrics["format_accuracy"], 100)
+        self.assertEqual(metrics["primary_set_hit_rate"], 100)
+        self.assertEqual(metrics["completion_rate"], 50)
+        self.assertEqual(metrics["strategy_micro_f1"], 100)
         self.assertFalse(metrics["complete"])
         self.assertEqual(metrics, evaluator.score_rows(self.rows, self.records()))
         self.export_args.limit = 1
@@ -279,7 +282,7 @@ class CheckpointTests(unittest.TestCase):
         self.assertEqual(scores["scored_samples"], 0)
         self.assertIsNone(scores["format_accuracy"])
         self.assertIsNone(scores["primary_set_hit_rate"])
-        self.assertIsNone(scores["completion_rate"])
+        self.assertEqual(scores["completion_rate"], 0)
 
     def test_export_requires_a_successful_prediction(self):
         self.args.limit = 1
@@ -336,14 +339,14 @@ class ScoringTests(unittest.TestCase):
             "c": {"status": "success", "prediction": annotation("Question", "Information", "Self-disclosure")},
         }
         scores = evaluator.score_rows(rows, records)
-        self.assertEqual(scores["primary_set_hit_rate"], 75)
-        self.assertEqual(scores["set_metric_samples"], 3)
+        self.assertEqual(scores["primary_set_hit_rate"], 100)
+        self.assertEqual(scores["set_metric_samples"], 2)
         self.assertEqual(scores["excluded_over_three_gold_samples"], 1)
-        self.assertAlmostEqual(scores["set_exact_match_rate"], 100 / 3)
-        # Eligible samples: TP=3, FP=1, FN=1, including the missing Information label.
-        self.assertEqual(scores["strategy_micro_f1"], 75)
+        self.assertEqual(scores["set_exact_match_rate"], 50)
+        # Only successful predictions are scored; the missing sample contributes no labels.
+        self.assertAlmostEqual(scores["strategy_micro_f1"], 600 / 7)
         self.assertEqual(scores["per_strategy"]["Others"]["fp"], 1)
-        self.assertEqual(scores["per_strategy"]["Information"]["fn"], 1)
+        self.assertEqual(scores["per_strategy"]["Information"]["fn"], 0)
         self.assertIsNone(scores["by_gold_label_count"]["4"]["set_exact_match_rate"])
         self.assertNotIn("emotion_acc", scores)
 

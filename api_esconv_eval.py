@@ -379,7 +379,7 @@ def percentage(numerator: int, denominator: int) -> float | None:
 
 
 def score_rows(rows: list[dict], records: dict[str, dict]) -> dict:
-    """Score unordered gold sets, excluding request errors from prediction metrics."""
+    """Score unordered gold sets using only successful API predictions."""
     counts = Counter()
     by_label = {label: Counter() for label in STRATEGIES}
     by_size = {}
@@ -387,22 +387,20 @@ def score_rows(rows: list[dict], records: dict[str, dict]) -> dict:
         record = records.get(str(row["id"]))
         counts["selected"] += 1
         valid = False
-        request_error = False
         parsed = dict.fromkeys(FIELDS)
         if record is None:
             counts["missing"] += 1
+            continue
         else:
             counts["recorded"] += 1
-            if record["status"] == "success":
-                counts["completed"] += 1
-                parsed = parse_annotation(record["prediction"], record.get("response_status"))
-                valid = parsed["parse_error"] is None
-                counts["invalid"] += not valid
-            else:
+            if record["status"] != "success":
                 counts["errors"] += 1
-                request_error = True
-        if request_error:
-            continue
+                continue
+            counts["completed"] += 1
+            parsed = parse_annotation(record["prediction"], record.get("response_status"))
+            valid = parsed["parse_error"] is None
+            counts["invalid"] += not valid
+
         counts["scored"] += 1
         counts["valid"] += valid
         gold = set(row["strategy"])
@@ -444,7 +442,7 @@ def score_rows(rows: list[dict], records: dict[str, dict]) -> dict:
         "scored_samples": counts["scored"], "valid_samples": counts["valid"],
         "invalid_outputs": counts["invalid"],
         "complete": counts["completed"] == counts["selected"],
-        "completion_rate": percentage(counts["completed"], counts["scored"]),
+        "completion_rate": percentage(counts["completed"], counts["selected"]),
         "format_accuracy": percentage(counts["valid"], counts["scored"]),
         "primary_hit_samples": counts["primary_hit"],
         "primary_set_hit_rate": percentage(counts["primary_hit"], counts["scored"]),
@@ -468,8 +466,8 @@ def score_rows(rows: list[dict], records: dict[str, dict]) -> dict:
         "scoring_notes": {
             "scale": "All rates, precision, recall, and F1 values are percentages.",
             "primary": "Gold labels are unordered; a primary hit means membership, not ranking accuracy.",
-            "invalid": "Missing and invalid outputs contribute no predicted labels and stay in denominators; request errors are excluded from prediction metrics.",
-            "sets": "Set and per-strategy metrics exclude request errors and gold sets larger than three; primary hits include larger sets.",
+            "invalid": "Missing samples and request errors are excluded from prediction metrics; successful but invalid outputs contribute no predicted labels and stay in denominators.",
+            "sets": "Set and per-strategy metrics use successful predictions and exclude gold sets larger than three; primary hits include larger sets.",
             "macro": "Macro-F1 averages all eight strategies; zero denominators give zero.",
             "emotion": "Source label only; neither predicted nor scored.",
         },
