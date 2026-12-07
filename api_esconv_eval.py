@@ -276,6 +276,8 @@ async def generate(args) -> None:
     api_key = args.api_key or os.getenv("API_KEY") or os.getenv("OPENAI_API_KEY")
     model = args.model or os.getenv("MODEL")
     api_type = api_type_value(getattr(args, "api_type", None) or os.getenv("API_TYPE"))
+    if api_type == "jev":
+        raise ValueError("Use api_esconv_jev.py for the JEV state/questions protocol.")
     validate_connection(base_url, api_key, model)
     rpm = args.rpm if args.rpm is not None else int(config.get("rpm", 20))
     concurrency = args.concurrency if args.concurrency is not None else int(config.get("concurrency", 4))
@@ -406,8 +408,9 @@ def score_rows(rows: list[dict], records: dict[str, dict]) -> dict:
         gold = set(row["strategy"])
         predicted = {parsed[field] for field in FIELDS if valid and parsed[field] is not None}
         counts["primary_hit"] += valid and parsed["primary_strategy"] in gold
-        counts["secondary_emitted"] += valid and parsed["secondary_strategy"] is not None
-        counts["tertiary_emitted"] += valid and parsed["tertiary_strategy"] is not None
+        for slot in ("secondary", "tertiary"):
+            counts[f"{slot}_emitted"] += valid and parsed[f"{slot}_strategy"] is not None
+            counts[f"{slot}_hit"] += valid and parsed[f"{slot}_strategy"] in gold
         group = by_size.setdefault(len(gold), Counter())
         group["samples"] += 1
         group["valid"] += valid
@@ -435,6 +438,12 @@ def score_rows(rows: list[dict], records: dict[str, dict]) -> dict:
     tp = sum(values["tp"] for values in by_label.values())
     fp = sum(values["fp"] for values in by_label.values())
     fn = sum(values["fn"] for values in by_label.values())
+    slot_metrics = {}
+    for slot, size in (("secondary", 2), ("tertiary", 3)):
+        gap = by_size.get(size, {}).get("samples", 0) - counts[f"{slot}_emitted"]
+        slot_metrics[f"{slot}_count_gap"] = gap
+        slot_metrics[f"{slot}_count_gap_rate"] = percentage(gap, counts["scored"])
+        slot_metrics[f"{slot}_hit_rate"] = percentage(counts[f"{slot}_hit"], counts[f"{slot}_emitted"])
     return {
         "dataset": "esconv", "selected_samples": counts["selected"],
         "recorded_samples": counts["recorded"], "missing_samples": counts["missing"],
@@ -448,6 +457,7 @@ def score_rows(rows: list[dict], records: dict[str, dict]) -> dict:
         "primary_set_hit_rate": percentage(counts["primary_hit"], counts["scored"]),
         "secondary_emitted_samples": counts["secondary_emitted"],
         "tertiary_emitted_samples": counts["tertiary_emitted"],
+        **slot_metrics,
         "set_metric_samples": counts["set_samples"],
         "excluded_over_three_gold_samples": counts["over_capacity"],
         "set_exact_match_samples": counts["exact"],
@@ -466,6 +476,7 @@ def score_rows(rows: list[dict], records: dict[str, dict]) -> dict:
         "scoring_notes": {
             "scale": "All rates, precision, recall, and F1 values are percentages.",
             "primary": "Gold labels are unordered; a primary hit means membership, not ranking accuracy.",
+            "optional_slots": "Count gap = gold sets with exactly 2 (secondary) or 3 (tertiary) labels minus non-null slot predictions; gap rate divides by scored_samples. Hit rate = emitted slot labels in the unordered gold set / emitted slot labels; no emissions gives null.",
             "invalid": "Missing samples and request errors are excluded from prediction metrics; successful but invalid outputs contribute no predicted labels and stay in denominators.",
             "sets": "Set and per-strategy metrics use successful predictions and exclude gold sets larger than three; primary hits include larger sets.",
             "macro": "Macro-F1 averages all eight strategies; zero denominators give zero.",
@@ -510,7 +521,8 @@ def export(args) -> None:
     evaluation.write_text_atomic(args.metrics, json.dumps(results, ensure_ascii=False, indent=2) + "\n")
     print(f"Scope: selected={results['selected_samples']}, recorded={results['recorded_samples']}, "
           f"missing={results['missing_samples']}, errors={results['request_errors']}, invalid={results['invalid_outputs']}")
-    for name in ("primary_set_hit_rate", "set_exact_match_rate", "strategy_micro_f1", "strategy_macro_f1"):
+    for name in ("primary_set_hit_rate", "set_exact_match_rate", "strategy_micro_f1", "strategy_macro_f1",
+                 "secondary_count_gap_rate", "secondary_hit_rate", "tertiary_count_gap_rate", "tertiary_hit_rate"):
         value = results[name]
         print(f"{name}: {value:.2f}%" if value is not None else f"{name}: n/a")
     print(f"Exported {len(lines)} successful records; excluded {results['request_errors']} request errors: "

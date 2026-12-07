@@ -201,6 +201,8 @@ async def generate(args):
     api_key = args.api_key or os.getenv("API_KEY") or os.getenv("OPENAI_API_KEY")
     model = args.model or os.getenv("MODEL")
     api_type = api_type_value(getattr(args, "api_type", None) or os.getenv("API_TYPE"))
+    if api_type == "jev":
+        raise ValueError("Use api_esconv_jev.py for the JEV state/questions protocol.")
     validate_connection(base_url, api_key, model)
     temperature = args.temperature if args.temperature is not None else float(config.get("temperature", 0.0))
     top_p = args.top_p if args.top_p is not None else float(config.get("top_p", 1.0))

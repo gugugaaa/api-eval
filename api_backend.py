@@ -1,4 +1,4 @@
-"""Small adapter for Responses, Chat Completions, and native Gemini APIs."""
+"""Adapters for generation APIs and the typed JEV Decisions API."""
 
 from __future__ import annotations
 
@@ -7,10 +7,12 @@ from dataclasses import dataclass
 import re
 from urllib.parse import urlsplit
 
+import httpx
 from openai import AsyncOpenAI
 
 
-API_TYPES = ("responses", "completions", "gemini")
+GENERATION_API_TYPES = ("responses", "completions", "gemini")
+API_TYPES = (*GENERATION_API_TYPES, "jev")
 
 
 def api_type_value(value: str | None) -> str:
@@ -18,7 +20,7 @@ def api_type_value(value: str | None) -> str:
     if value == "response":
         value = "responses"
     if value not in API_TYPES:
-        raise ValueError(f"Unknown API_TYPE {value!r}; choose responses, completions, or gemini.")
+        raise ValueError(f"Unknown API_TYPE {value!r}; choose {', '.join(API_TYPES)}.")
     return value
 
 
@@ -219,7 +221,12 @@ class APIBackend:
         self.base_url, self.api_key, self.timeout = base_url, api_key, timeout
 
     async def __aenter__(self):
-        if self.api_type == "gemini":
+        if self.api_type == "jev":
+            self.context = httpx.AsyncClient(
+                headers={"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json"},
+                timeout=self.timeout,
+            )
+        elif self.api_type == "gemini":
             from google import genai
 
             self.context = genai.Client(
@@ -238,6 +245,8 @@ class APIBackend:
 
     async def create(self, *, model: str, input: list[dict], temperature: float,
                      top_p: float, max_output_tokens: int) -> APIResult:
+        if self.api_type == "jev":
+            raise ValueError("JEV requires state/questions; use decide() or api_esconv_jev.py.")
         if self.api_type == "responses":
             response = await self.client.responses.create(
                 model=model, input=input, temperature=temperature, top_p=top_p,
@@ -259,3 +268,19 @@ class APIBackend:
             config["thinking_config"] = thinking
         response = await self.client.models.generate_content(model=model, contents=contents, config=config)
         return normalize_gemini(response)
+
+    async def decide(self, *, model: str, state: list, questions: dict) -> dict:
+        """Send the typed payload unchanged; the caller validates its answer schema."""
+        if self.api_type != "jev":
+            raise ValueError("decide() requires API_TYPE=jev.")
+        url = self.base_url.rstrip("/")
+        if not url.endswith("/decisions"):
+            url += "/decisions"
+        response = await self.client.post(url, json={"model": model, "state": state, "questions": questions})
+        response.raise_for_status()
+        result = response.json()
+        if not isinstance(result, dict) or result.get("error") or not isinstance(result.get("answers"), dict):
+            raise ValueError("Decisions response must contain answers and no error.")
+        if set(result["answers"]) != set(questions):
+            raise ValueError("Decisions response questions do not match the request.")
+        return result

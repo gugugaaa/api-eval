@@ -263,6 +263,10 @@ class CheckpointTests(unittest.TestCase):
         self.assertEqual(metrics["set_metric_samples"], 2)
         self.assertEqual(metrics["format_accuracy"], 100)
         self.assertEqual(metrics["primary_set_hit_rate"], 100)
+        self.assertIsNone(metrics["secondary_hit_rate"])
+        self.assertIsNone(metrics["tertiary_hit_rate"])
+        self.assertIn("secondary_count_gap_rate:", summary.getvalue())
+        self.assertIn("tertiary_hit_rate: n/a", summary.getvalue())
         self.assertEqual(metrics["completion_rate"], 50)
         self.assertEqual(metrics["strategy_micro_f1"], 100)
         self.assertFalse(metrics["complete"])
@@ -326,6 +330,37 @@ class CheckpointTests(unittest.TestCase):
 
 
 class ScoringTests(unittest.TestCase):
+    def test_optional_slot_gaps_and_hit_rates(self):
+        rows = [
+            {"id": "a", "strategy": ["Question", "Information"]},
+            {"id": "b", "strategy": ["Question", "Information", "Others"]},
+            {"id": "c", "strategy": ["Question"]},
+            {"id": "invalid", "strategy": ["Question", "Others"]},
+            {"id": "missing", "strategy": ["Question", "Information", "Others"]},
+            {"id": "error", "strategy": ["Question", "Information"]},
+        ]
+        records = {
+            "a": {"status": "success", "prediction": annotation("Question", "Information")},
+            "b": {"status": "success", "prediction": annotation("Question", "Information", "Others")},
+            "c": {"status": "success", "prediction": annotation("Question", "Others", "Information")},
+            "invalid": {"status": "success", "prediction": "not JSON"},
+            "error": {"status": "error", "prediction": ""},
+        }
+        scores = evaluator.score_rows(rows, records)
+        self.assertEqual(scores["scored_samples"], 4)
+        # Exactly-two gold sets include a and invalid, not the three-label b.
+        self.assertEqual(scores["secondary_count_gap"], -1)
+        self.assertEqual(scores["secondary_count_gap_rate"], -25)
+        self.assertAlmostEqual(scores["secondary_hit_rate"], 200 / 3)
+        self.assertEqual(scores["tertiary_count_gap"], -1)
+        self.assertEqual(scores["tertiary_count_gap_rate"], -25)
+        self.assertEqual(scores["tertiary_hit_rate"], 50)
+        empty = evaluator.score_rows(rows, {})
+        self.assertEqual(empty["secondary_count_gap"], 0)
+        self.assertIsNone(empty["secondary_count_gap_rate"])
+        self.assertIsNone(empty["secondary_hit_rate"])
+        self.assertIsNone(empty["tertiary_hit_rate"])
+
     def test_unordered_sets_partial_credit_and_over_capacity(self):
         rows = [
             {"id": "a", "strategy": ["Question", "Providing Suggestions"]},

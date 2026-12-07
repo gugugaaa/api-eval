@@ -63,9 +63,15 @@ excluded from these set metrics; primary hit rate still includes them. Macro-F1
 averages all eight strategies with zero for undefined class scores. No gold
 list is truncated or treated as a ranking. `Others` may cooccur with other labels.
 
+For secondary / tertiary slots, `*_count_gap` is the number of scored gold sets
+with exactly 2 / 3 labels minus the number of valid non-null slot predictions;
+`*_count_gap_rate` divides this signed difference by `scored_samples` × 100%.
+`*_hit_rate` is gold-set membership hits divided by non-null slot predictions
+× 100% (null when none are emitted). These rates also appear in the export console.
+
 ## 配置与试跑
 
-`.env` 配置接口类型和服务商连接信息，三种接口都必须填写 `BASE_URL`、`API_KEY`、`MODEL`：
+`.env` 配置接口类型和服务商连接信息，接口都必须填写 `BASE_URL`、`API_KEY`、`MODEL`：
 
 ```dotenv
 API_TYPE=responses
@@ -79,8 +85,19 @@ MODEL=...
 | `responses`（默认） | OpenAI Responses | `https://provider.example/v1` | `/v1/responses` |
 | `completions` | OpenAI Chat Completions | `https://provider.example/v1` | `/v1/chat/completions` |
 | `gemini` | Gemini 原生 `generateContent` | `https://provider.example/v1beta` | `/v1beta/models/{MODEL}:generateContent` |
+| `jev` | Decisions（使用 `api_esconv_jev.py`） | `https://openrouter.ai/api/alpha` | `/api/alpha/decisions` |
 
-`response` 也作为 `responses` 的别名接受。两个脚本均支持 `--api-type` 覆盖 `.env`。`completions` 指聊天接口；`gemini` 使用 `google-genai`，适用于第三方 Gemini 原生协议，不走 Google 默认地址。
+`response` 也作为 `responses` 的别名接受。脚本支持 `--api-type` 覆盖 `.env`。`completions` 指聊天接口；`gemini` 使用 `google-genai`，适用于第三方 Gemini 原生协议，不走 Google 默认地址。
+
+JEV 使用独立脚本，payload 沿用 `vllm-jev.ipynb` 的单个 `strategy` choice 问题、英文指令和八类定义。`state` 字段按 Decisions 示例包装成含一段 JSON 文本的列表；保留 emotion gold 作为上下文，不发送 strategy gold。不发送 temperature、top_p、token budget 或 reasoning 参数。
+
+```powershell
+.\.venv\Scripts\python.exe .\api_esconv_jev.py run --api-type jev `
+  --base-url https://openrouter.ai/api/alpha --model liquid/d1.3-ultra --limit 30
+.\.venv\Scripts\python.exe .\api_esconv_jev.py export --limit 30
+```
+
+密钥使用 `.env` 的 `API_KEY`，也支持 `OPENROUTER_API_KEY`。可将 `.env` 的 `API_TYPE`、`BASE_URL`、`MODEL` 配成上述值后省略对应参数；`BASE_URL` 也可填写完整 `/decisions` 地址。默认独立数据库 `esconv_jev_checkpoint.sqlite3`，输出 `esconv_jev_predictions.jsonl` 和 `esconv_jev_evaluation.json`。保留完整 `answers`（包括服务端返回的 confidence 等字段）、八类概率和 usage；验证概率完整、归一化且选择最大项。失败可续跑，输入、payload、模型或地址变化须换 `--db`。指标只统计有效成功样本的主策略 gold 集合命中率，不统计次策略和第三策略。
 
 `BASE_URL` 填服务商的 API 基地址，不包含 `/responses`、`/chat/completions` 或具体模型方法。保留第三方要求的代理路径前缀；不再强制以 `/v1` 结尾。Gemini 地址末尾的 `/v1`、`/v1beta`、`/v1alpha` 会作为 API 版本使用，不会重复添加；未写版本时默认追加 `/v1beta`。例如 `https://provider.example/proxy/v1beta` 会请求 `/proxy/v1beta/models/{MODEL}:generateContent`。
 

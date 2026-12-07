@@ -16,6 +16,7 @@ from unittest.mock import patch
 
 import api_backend as backend
 import api_esconv_eval
+import api_esconv_jev
 import api_responses_eval
 
 
@@ -77,6 +78,80 @@ class BackendProtocolTests(unittest.TestCase):
         self.server.requests = []
         self.server.status_code = 200
 
+    def test_jev_typed_payload_auth_and_full_endpoint(self):
+        request = {"state": ["listing", {"type": "image_url", "image_url": {"url": "data:image/png;base64,eA=="}}],
+                   "questions": {"match": {"type": "noul", "instructions": "Does it match?",
+                                           "criteria": {"true": "matches", "false": "differs"}}}}
+        self.server.reply = {"answers": {"match": {"noul": 0.9}}}
+
+        async def run(suffix):
+            async with backend.APIBackend(api_type="jev", base_url=self.origin + suffix,
+                                          api_key="fake-key", timeout=10) as client:
+                return await client.decide(model="liquid/d1.3-ultra", **request)
+
+        for suffix in ("/proxy/api/alpha", "/proxy/api/alpha/decisions/"):
+            with self.subTest(suffix=suffix):
+                result = asyncio.run(run(suffix))
+                path, headers, body = self.server.requests[-1]
+                self.assertEqual(path, "/proxy/api/alpha/decisions")
+                self.assertEqual(headers["Authorization"], "Bearer fake-key")
+                self.assertEqual(body, {"model": "liquid/d1.3-ultra", **request})
+                self.assertEqual(result, self.server.reply)
+        for invalid in ({"error": {"message": "bad request"}}, {"answers": {}}, {"answers": []}):
+            self.server.reply = invalid
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                asyncio.run(run("/api/alpha"))
+        self.server.status_code = 500
+        self.server.requests.clear()
+        with self.assertRaises(Exception):
+            asyncio.run(run("/api/alpha"))
+        self.assertEqual(len(self.server.requests), 1)
+
+    def test_jev_run_resume_invalid_retry_and_export(self):
+        probabilities = dict.fromkeys(api_esconv_jev.STRATEGIES, 0.0)
+        probabilities["Question"] = 1.0
+        answer = {"choice": "Question", "probabilities": probabilities,
+                  "confidence": 0.7, "x_label_mass": 0.8}
+        self.server.reply = {"answers": {"strategy": answer}, "usage": {"input_tokens": 42}}
+        row = {"id": "example", "dataset": "esconv", "dialogue_history": [], "current_utterance": "current",
+               "reference_response": "reference", "emotion": "sadness", "strategy": ["Question", "Information"]}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "input.jsonl"
+            source.write_text(json.dumps(row) + "\n", encoding="utf-8")
+            args = api_esconv_jev.build_parser().parse_args([
+                "run", "--input", str(source), "--db", str(root / "checkpoint.sqlite3"),
+                "--api-type", "jev", "--base-url", self.origin + "/api/alpha", "--api-key", "fake-key",
+                "--model", "test-model", "--rpm", "600000", "--retries", "0",
+            ])
+            with contextlib.redirect_stdout(io.StringIO()):
+                # Invalid typed answers are recorded as failures and tried again on resume.
+                self.server.reply["answers"]["strategy"]["probabilities"] = {"Question": 1.0}
+                asyncio.run(api_esconv_jev.generate(args))
+                with contextlib.closing(sqlite3.connect(args.db)) as db:
+                    self.assertEqual(db.execute("SELECT status FROM annotations").fetchone()[0], "error")
+                self.server.reply["answers"]["strategy"]["probabilities"] = probabilities
+                asyncio.run(api_esconv_jev.generate(args))
+                asyncio.run(api_esconv_jev.generate(args))
+                self.assertEqual(len(self.server.requests), 2)
+                ex = api_esconv_jev.build_parser().parse_args([
+                    "export", "--input", str(source), "--db", str(args.db),
+                    "--output", str(root / "predictions.jsonl"), "--metrics", str(root / "metrics.json"),
+                ])
+                api_esconv_jev.export(ex)
+                exported = json.loads(ex.output.read_text(encoding="utf-8"))
+                self.assertEqual(exported["answers"]["strategy"], answer)
+                self.assertEqual(exported["probabilities"], probabilities)
+                self.assertEqual(exported["usage"], {"input_tokens": 42})
+                self.assertEqual(json.loads(ex.metrics.read_text(encoding="utf-8"))["primary_set_hit_rate_percent"], 100)
+                args.model = "other-model"
+                with self.assertRaisesRegex(ValueError, "Model or endpoint changed"):
+                    asyncio.run(api_esconv_jev.generate(args))
+                row["reference_response"] = "changed"
+                source.write_text(json.dumps(row) + "\n", encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "input or payload changed"):
+                    api_esconv_jev.export(ex)
+
     def call(self, api_type, *, model="test-model", suffix=None, messages=None):
         async def run():
             async with backend.APIBackend(
@@ -96,7 +171,7 @@ class BackendProtocolTests(unittest.TestCase):
             {"type": "input_audio", "input_audio": {"data": data, "format": "wav"}},
             {"type": "input_image", "image_url": "data:image/jpeg;base64," + data},
         ]}]
-        for mode in backend.API_TYPES:
+        for mode in backend.GENERATION_API_TYPES:
             with self.subTest(mode=mode):
                 self.server.reply = reply(mode)
                 result = self.call(mode, messages=messages)
@@ -169,7 +244,7 @@ class BackendProtocolTests(unittest.TestCase):
         self.assertEqual(result.output_tokens, 8)
         self.assertTrue(result.reasoning_content_exposed)
         self.assertFalse(backend.reasoning_status(result)["thinking_disabled_confirmed"])
-        for mode in backend.API_TYPES:
+        for mode in backend.GENERATION_API_TYPES:
             self.server.reply = reply(mode)
             self.server.reply.pop("usageMetadata" if mode == "gemini" else "usage")
             with self.subTest(mode=mode):
@@ -185,7 +260,7 @@ class BackendProtocolTests(unittest.TestCase):
     def test_sdk_retries_disabled_so_existing_runner_controls_retry_count(self):
         self.server.status_code = 500
         self.server.reply = {"error": {"code": 500, "message": "test failure", "status": "INTERNAL"}}
-        for mode in backend.API_TYPES:
+        for mode in backend.GENERATION_API_TYPES:
             with self.subTest(mode=mode):
                 self.server.requests.clear()
                 with self.assertRaises(Exception):
