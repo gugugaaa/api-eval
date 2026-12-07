@@ -1,4 +1,6 @@
 rpm: 100
+# JEV: ORIGIN uses the paper definitions; DETAILED keeps the notebook prompt.
+prompt_mode: ORIGIN
 concurrency: 5
 video_max_pixels: 50176
 fps_max_frames: 4

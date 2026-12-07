@@ -25,7 +25,7 @@ import evaluation
 
 
 # Kept verbatim from vllm-jev.ipynb; only state's wire representation changes.
-STRATEGY_INSTRUCTIONS = """
+DETAILED_INSTRUCTIONS = """
 You annotate the listener support strategy for empathetic dialogue test examples.
 Label ONLY the single primary strategy actually executed by reference_response.
 
@@ -67,7 +67,7 @@ Select the main strategy actually executed by reference_response.
 Do not replace it with a strategy you would prefer to use.
 """.strip()
 
-CRITERIA = {
+DETAILED_CRITERIA = {
     "Question": """Question: seeks an answer, elaboration, clarification, or exploration from
   the speaker. A genuine question is the main act. A rhetorical question used
   to give advice is Providing Suggestions.
@@ -103,12 +103,34 @@ CRITERIA = {
   which no category is clearly the main act. Do not force a support strategy.
 """.strip(),
 }
-STRATEGIES = tuple(CRITERIA)
+ORIGIN_INSTRUCTIONS = "Select the primary support strategy used in reference_response."
+ORIGIN_CRITERIA = {
+    "Question": "Asking for information related to the problem to help the help-seeker articulate the issues that they face.",
+    "Restatement or Paraphrasing": "A simple, more concise rephrasing of the help-seeker’s statements that could help them see their situation more clearly.",
+    "Reflection of feelings": "Articulate and describe the help-seeker’s feelings.",
+    "Self-disclosure": "Divulge similar experiences that you have had or emotions that you share with the help-seeker to express your empathy.",
+    "Affirmation and Reassurance": "Affirm the helpseeker’s strengths, motivation, and capabilities and provide reassurance and encouragement.",
+    "Providing Suggestions": "Provide suggestions about how to change, but be careful to not overstep and tell them what to do.",
+    "Information": "Provide useful information to the help-seeker, for example with data, facts, opinions, resources, or by answering questions.",
+    "Others": "Exchange pleasantries and use other support strategies that do not fall into the above categories.",
+}
+PROMPTS = {
+    "ORIGIN": (ORIGIN_INSTRUCTIONS, ORIGIN_CRITERIA),
+    "DETAILED": (DETAILED_INSTRUCTIONS, DETAILED_CRITERIA),
+}
+STRATEGIES = tuple(ORIGIN_CRITERIA)
 DEFAULT_DB = ROOT / "esconv_jev_checkpoint.sqlite3"
 
 
-def make_request(row: dict) -> dict:
+def prompt_mode_value(value: str) -> str:
+    if not isinstance(value, str) or value.strip().upper() not in PROMPTS:
+        raise ValueError("prompt_mode must be ORIGIN or DETAILED.")
+    return value.strip().upper()
+
+
+def make_request(row: dict, prompt_mode: str = "ORIGIN") -> dict:
     """Gold strategy and bookkeeping stay outside state, as in the notebook."""
+    instructions, criteria = PROMPTS[prompt_mode_value(prompt_mode)]
     state = {
         "topic": row.get("topic"),
         "context": row.get("context"),
@@ -121,7 +143,7 @@ def make_request(row: dict) -> dict:
     return {
         "state": [json.dumps(state, ensure_ascii=False)],
         "questions": {"strategy": {
-            "type": "choice", "instructions": STRATEGY_INSTRUCTIONS, "criteria": dict(CRITERIA),
+            "type": "choice", "instructions": instructions, "criteria": dict(criteria),
         }},
     }
 
@@ -146,15 +168,15 @@ def validate_answer(result: dict) -> dict:
     return answer
 
 
-def request_hash(row: dict, model: str, base_url: str) -> str:
-    value = {"request": {"model": model, **make_request(row)},
+def request_hash(row: dict, model: str, base_url: str, prompt_mode: str = "ORIGIN") -> str:
+    value = {"request": {"model": model, **make_request(row, prompt_mode)},
              "base_url": base_url.rstrip("/"), "gold": row["strategy"]}
     # Preserve criteria order: option order is part of this protocol.
     return hashlib.sha256(json.dumps(value, ensure_ascii=False, allow_nan=False).encode()).hexdigest()
 
 
 def read_records(db: sqlite3.Connection, rows: list[dict], *, model: str | None = None,
-                 base_url: str | None = None) -> dict[str, dict]:
+                 base_url: str | None = None, prompt_mode: str | None = None) -> dict[str, dict]:
     source = {str(row["id"]): row for row in rows}
     records = {}
     for dataset, rid, status, raw in db.execute("SELECT dataset, sample_id, status, result_json FROM annotations"):
@@ -165,10 +187,14 @@ def read_records(db: sqlite3.Connection, rows: list[dict], *, model: str | None 
         if model is not None and (record.get("model") != model
                                   or record.get("base_url") != base_url.rstrip("/")):
             raise ValueError("Model or endpoint changed; use a new --db.")
+        # Records from before prompt modes used the unchanged DETAILED payload.
+        saved_mode = prompt_mode_value(record.get("prompt_mode", "DETAILED"))
+        if prompt_mode is not None and saved_mode != prompt_mode:
+            raise ValueError("prompt_mode changed; use a new --db.")
         if rid not in source:
             continue
         row = source[rid]
-        if (record.get("request_sha256") != request_hash(row, record["model"], record["base_url"])
+        if (record.get("request_sha256") != request_hash(row, record["model"], record["base_url"], saved_mode)
                 or record.get("gold") != {"emotion": row["emotion"], "strategy": row["strategy"]}):
             raise ValueError(f"{rid}: input or payload changed; use a new --db.")
         if status == "success":
@@ -188,6 +214,7 @@ async def generate(args) -> None:
     model = args.model or os.getenv("MODEL")
     validate_connection(base_url, api_key, model)
     config = yaml.safe_load(CONFIG_PATH.read_text(encoding="utf-8")) or {}
+    prompt_mode = prompt_mode_value(config.get("prompt_mode", "ORIGIN"))
     rpm = args.rpm if args.rpm is not None else int(config.get("rpm", 20))
     concurrency = args.concurrency if args.concurrency is not None else int(config.get("concurrency", 4))
     if rpm < 1 or concurrency < 1 or args.retries < 0 or not math.isfinite(args.timeout) or args.timeout <= 0:
@@ -196,10 +223,11 @@ async def generate(args) -> None:
     db = open_db(args.db)
     counts = Counter()
     try:
-        saved = read_records(db, rows, model=model, base_url=base_url)
+        saved = read_records(db, rows, model=model, base_url=base_url, prompt_mode=prompt_mode)
         pending = iter(row for row in rows if saved.get(str(row["id"]), {}).get("status") != "success")
         skipped = sum(record["status"] == "success" for record in saved.values())
-        print(f"Selected {len(rows)} samples: completed={skipped}, remaining={len(rows) - skipped}", flush=True)
+        print(f"prompt_mode={prompt_mode}; selected {len(rows)} samples: "
+              f"completed={skipped}, remaining={len(rows) - skipped}", flush=True)
         if skipped == len(rows):
             return
         limiter = RateLimiter(rpm)
@@ -211,7 +239,7 @@ async def generate(args) -> None:
                     for attempt in range(args.retries + 1):
                         await limiter.wait()
                         try:
-                            result = await client.decide(model=model, **make_request(row))
+                            result = await client.decide(model=model, **make_request(row, prompt_mode))
                             answer = validate_answer(result)
                             error = None
                             break
@@ -228,13 +256,14 @@ async def generate(args) -> None:
                     record = {
                         "id": str(row["id"]), "dataset": "esconv", "api_type": "jev",
                         "model": model, "base_url": base_url.rstrip("/"),
+                        "prompt_mode": prompt_mode,
                         "gold": {"emotion": row["emotion"], "strategy": row["strategy"]},
                         "strategy": answer["choice"] if answer else None,
                         "probabilities": answer["probabilities"] if answer else None,
                         "answers": result["answers"] if answer else None,
                         "usage": result.get("usage") if result else None,
                         "status": status, "error": error,
-                        "request_sha256": request_hash(row, model, base_url),
+                        "request_sha256": request_hash(row, model, base_url, prompt_mode),
                         "latency_seconds": time.perf_counter() - started,
                     }
                     db.execute("""INSERT INTO annotations(dataset, sample_id, status, result_json) VALUES (?, ?, ?, ?)
@@ -276,6 +305,7 @@ def export(args) -> None:
     hits = sum(record["strategy"] in record["gold"]["strategy"] for record in successful)
     metrics = {
         "dataset": "esconv", "api_type": "jev", "selected_samples": len(rows),
+        "prompt_modes": sorted({record.get("prompt_mode", "DETAILED") for record in successful}),
         "recorded_samples": len(records), "successful_samples": len(successful),
         "request_errors": sum(record["status"] == "error" for record in records.values()),
         "missing_samples": len(rows) - len(records), "complete": len(successful) == len(rows),

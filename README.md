@@ -89,7 +89,7 @@ MODEL=...
 
 `response` 也作为 `responses` 的别名接受。脚本支持 `--api-type` 覆盖 `.env`。`completions` 指聊天接口；`gemini` 使用 `google-genai`，适用于第三方 Gemini 原生协议，不走 Google 默认地址。
 
-JEV 使用独立脚本，payload 沿用 `vllm-jev.ipynb` 的单个 `strategy` choice 问题、英文指令和八类定义。`state` 字段按 Decisions 示例包装成含一段 JSON 文本的列表；保留 emotion gold 作为上下文，不发送 strategy gold。不发送 temperature、top_p、token budget 或 reasoning 参数。
+JEV 使用独立脚本，单个 `strategy` choice 问题。在 `config.yaml` 中用 `prompt_mode: ORIGIN`（默认）选择论文原版八类定义，指令仅为“选择 reference_response 使用的主要支持策略”；`prompt_mode: DETAILED` 保留 `vllm-jev.ipynb` 的原有指令、示例和边界规则。两种模式均使用英文请求，`state` 为含一段 JSON 文本的列表；保留 emotion gold 作为上下文，不发送 strategy gold。不发送 temperature、top_p、token budget 或 reasoning 参数。切换模式需换 `--db`；旧版无模式字段的检查点按 `DETAILED` 识别，导出按记录中的模式校验，不依赖当前 YAML 设置。
 
 ```powershell
 .\.venv\Scripts\python.exe .\api_esconv_jev.py run --api-type jev `

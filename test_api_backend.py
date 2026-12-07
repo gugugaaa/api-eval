@@ -124,7 +124,9 @@ class BackendProtocolTests(unittest.TestCase):
                 "--api-type", "jev", "--base-url", self.origin + "/api/alpha", "--api-key", "fake-key",
                 "--model", "test-model", "--rpm", "600000", "--retries", "0",
             ])
-            with contextlib.redirect_stdout(io.StringIO()):
+            config = root / "config.yaml"
+            config.write_text("prompt_mode: ORIGIN\n", encoding="utf-8")
+            with patch.object(api_esconv_jev, "CONFIG_PATH", config), contextlib.redirect_stdout(io.StringIO()):
                 # Invalid typed answers are recorded as failures and tried again on resume.
                 self.server.reply["answers"]["strategy"]["probabilities"] = {"Question": 1.0}
                 asyncio.run(api_esconv_jev.generate(args))
@@ -143,7 +145,14 @@ class BackendProtocolTests(unittest.TestCase):
                 self.assertEqual(exported["answers"]["strategy"], answer)
                 self.assertEqual(exported["probabilities"], probabilities)
                 self.assertEqual(exported["usage"], {"input_tokens": 42})
+                self.assertEqual(exported["prompt_mode"], "ORIGIN")
                 self.assertEqual(json.loads(ex.metrics.read_text(encoding="utf-8"))["primary_set_hit_rate_percent"], 100)
+                config.write_text("prompt_mode: DETAILED\n", encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "prompt_mode changed"):
+                    asyncio.run(api_esconv_jev.generate(args))
+                # Export follows the saved mode, even after YAML is changed.
+                api_esconv_jev.export(ex)
+                config.write_text("prompt_mode: ORIGIN\n", encoding="utf-8")
                 args.model = "other-model"
                 with self.assertRaisesRegex(ValueError, "Model or endpoint changed"):
                     asyncio.run(api_esconv_jev.generate(args))
